@@ -159,9 +159,9 @@ class Generator:
                 exprs, new, replaced = [], [], {}
 
                 def tr(name, raw):
-                    s, ok = sqlx.translate_expr(raw, self.dialect)
+                    s, ok, why = sqlx.translate_expr_ex(raw, self.dialect)
                     if not ok:
-                        notes.append(f"expression for {name} was only partly translated: {raw}")
+                        notes.append(f"expression for {name} needs review ({'; '.join(why)}): {raw}")
                         rank[0] = 2
                     return s
 
@@ -230,10 +230,10 @@ class Generator:
                 for o in c.outputs:
                     raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
                     if raw:
-                        s, ok = sqlx.translate_expr(raw, self.dialect)
+                        s, ok, why = sqlx.translate_expr_ex(raw, self.dialect)
                         if not ok:
                             rank[0] = 2
-                            notes.append(f"split condition '{o.name}' was only partly translated: {raw}")
+                            notes.append(f"split condition '{o.name}' needs review ({'; '.join(why)}): {raw}")
                         conds.append((o.name, s))
                 mine = dict(conds).get(out)
                 where = mine if mine else ("not (" + " or ".join(f"coalesce({s}, false)" if self.dialect not in ("tsql", "fabric") else s for _n, s in conds) + ")" if conds else "1 = 1")
