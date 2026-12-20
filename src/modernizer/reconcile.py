@@ -97,12 +97,57 @@ def new_query(model, columns, dialect, relation=None):
     return sql.replace(ref, relation or "{{ ref('%s') }}" % model)
 
 
+def class_of_sql_type(sql_type):
+    """Check class of a SQL type name such as 'decimal(38,6)', 'varchar' or 'timestamp'."""
+    t = (sql_type or "").lower()
+    if re.match(r"(tiny|small|big)?int|integer|decimal|numeric|double|real|float|money", t):
+        return "numeric"
+    if re.match(r"(n)?(var)?char|text|string", t):
+        return "text"
+    if re.match(r"date|timestamp|datetime", t):
+        return "date"
+    return ""
+
+
+def infer_select_classes(select, catalog, known):
+    """{output column: check class} for a SELECT, where it can be told without guessing.
+
+    known: {'catalog.schema.table' in lower case: {column in lower case: class}}.
+    A column gets a class when it is a plain reference to a column of known
+    class, an aggregate that is always numeric, a literal or a cast. Any other
+    expression is left without a class.
+    """
+    sel = select if isinstance(select, exp.Select) else select.find(exp.Select)
+    if sel is None:
+        return {}
+    tables = {(t.alias or t.name).lower(): f"{catalog}.{t.db or 'dbo'}.{t.name}".lower() for t in sel.find_all(exp.Table) if t.name}
+    out = {}
+    for e in sel.expressions:
+        inner, cls = e.unalias(), ""
+        if isinstance(inner, (exp.Sum, exp.Count, exp.Avg)):
+            cls = "numeric"
+        elif isinstance(inner, exp.Literal):
+            cls = "text" if inner.is_string else "numeric"
+        elif isinstance(inner, (exp.Cast, exp.TryCast)):
+            cls = class_of_sql_type(inner.to.sql())
+        elif isinstance(inner, exp.Column):
+            tid = tables.get(inner.table.lower()) if inner.table else (next(iter(tables.values())) if len(tables) == 1 else None)
+            cls = known.get(tid, {}).get(inner.name.lower(), "")
+        if cls and e.alias_or_name:
+            out[e.alias_or_name] = cls
+    return out
+
+
 def model_columns(m):
     """[(column, dtype)] to compare for a generated model, and how reliable that list is."""
     if m.get("final_cols"):
         return [(ext, m.get("col_types", {}).get(ext, "")) for _pipe, ext in m["final_cols"]], "from the destination's column mapping"
     if m.get("cols"):
-        return [(c, "") for c in m["cols"]], "from the select list; types unknown, so only non-null counts are compared"
+        types = m.get("col_types", {})
+        typed = sum(1 for c in m["cols"] if types.get(c))
+        basis = (f"from the select list; type known for {typed} of {len(m['cols'])} columns, the others are compared on non-null count only"
+                 if typed else "from the select list; types unknown, so only non-null counts are compared")
+        return [(c, types.get(c, "")) for c in m["cols"]], basis
     return [], "column list unknown: only the row count is compared"
 
 

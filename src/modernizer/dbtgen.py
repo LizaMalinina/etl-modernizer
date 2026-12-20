@@ -10,7 +10,7 @@ import sqlglot
 import yaml
 from sqlglot import exp
 
-from . import sqlx
+from . import reconcile, sqlx, standin
 from .dtsx import lookup_no_match
 from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
 
@@ -67,6 +67,22 @@ class Generator:
         else:
             sname, db = f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat
         return "{{ ref('%s') }}" % self.staging_model(sname, db, schema, name)
+
+    def known_classes(self):
+        """Check class of every table column whose type a package states: source metadata and destination mappings."""
+        if not hasattr(self, "_known_classes"):
+            known = {t: {c.lower(): reconcile.class_of_sql_type(typ) for c, typ in cols.items() if typ}
+                     for t, cols in standin.source_columns(list(self.pk.values())).items()}
+            for pkg in self.pk.values():
+                for t in pkg.tasks:
+                    for c in (t.dataflow.components.values() if t.dataflow else []):
+                        if c.kind == "destination" and c.col_map:
+                            raw = c.props.get("OpenRowset") or c.props.get("TableOrViewName")
+                            if raw:
+                                tid = f"{catalog_of(pkg.connections.get(c.connection))}.{sqlx.norm_table(raw)}".lower()
+                                known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
+            self._known_classes = known
+        return self._known_classes
 
     def staging_model(self, sname, db, schema, table):
         """Register a source table and return the name of its staging model.
@@ -484,6 +500,9 @@ class Generator:
                                  "note that dbt will also update existing keys unless merge_update_columns is restricted")
             if not key:
                 notes.append("INSERT ... SELECT became a full-rebuild table; confirm the original was not appending history")
+        col_types = reconcile.infer_select_classes(sel, cat, self.known_classes())
+        if col_types:
+            m["col_types"] = col_types
         sql, tree = self.conv(sel, cat, w.model, notes)
         if len(key) == 1:
             m["tests"] += [(key[0], "unique"), (key[0], "not_null")]

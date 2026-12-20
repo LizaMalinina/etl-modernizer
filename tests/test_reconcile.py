@@ -119,3 +119,15 @@ def test_column_spec_is_validated():
     assert reconcile.parse_columns("a:numeric, b c:text, d") == [("a", "numeric"), ("b c", "text"), ("d", "other")]
     with pytest.raises(ValueError):
         reconcile.parse_columns("a:money")
+
+
+def test_column_classes_are_inferred_for_sql_models_without_guessing():
+    known = {"dwh.stg.orders": {"orderid": "numeric", "customer": "text", "orderdate": "date"}}
+    tree = sqlglot.parse_one(
+        "SELECT o.OrderID, o.Customer AS CustomerName, o.OrderDate, SUM(o.Amount) AS Total, UPPER(o.Customer) AS Shouted, "
+        "CAST(o.Flag AS varchar(5)) AS FlagText, 1 AS One, o.Unknown FROM stg.Orders AS o GROUP BY o.OrderID", read="tsql")
+    got = reconcile.infer_select_classes(tree, "DWH", known)
+    assert got == {"OrderID": "numeric", "CustomerName": "text", "OrderDate": "date", "Total": "numeric", "FlagText": "text", "One": "numeric"}
+    cols, basis = reconcile.model_columns({"cols": ["OrderID", "Shouted"], "col_types": got})
+    assert cols == [("OrderID", "numeric"), ("Shouted", "")] and "1 of 2" in basis
+    assert "OrderID.sum" in reconcile.old_query("DWH.dw.Orders", cols) and "Shouted.sum" not in reconcile.old_query("DWH.dw.Orders", cols)
