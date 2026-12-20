@@ -105,6 +105,13 @@ modernizer column-impact path/to/ssis AdventureWorksLTDW2012.SalesLT.Address.Cit
   AdventureWorksLTDW2012.Staging.StgAddress.City
 ```
 
+The tool keeps three levels of knowledge apart and never mixes them:
+
+- **certain** (`sources`): the package states that the value is made from these columns;
+- **possible** (`possible_sources`): the package narrows the answer to a set but
+  does not say which, so the row is marked for manual verification;
+- **unknown**: nothing can be said, and the note gives the reason.
+
 Each row of `column_lineage.csv` has a kind:
 
 | Kind | Meaning |
@@ -113,18 +120,40 @@ Each row of `column_lineage.csv` has a kind:
 | derived | computed, converted, looked up, or made from several columns |
 | constant | not made from any column (a literal or an SSIS variable) |
 | procedure | ends at the result of a stored procedure, which the package does not open |
+| uncertain | at least part of the answer is a list of candidates in `possible_sources`; verify manually |
 | partial, unresolved | some or all of the chain could not be followed; the note names the component |
 
-On the 105 distinct real packages there are 993 target columns: 655 (65 %)
-trace to source columns or are constants, 302 (30 %) end at a stored procedure
-result, and 36 (4 %) are partly or fully unresolved. The unresolved ones are
-behind script components, custom components, fuzzy lookups, text mining
-components, cache lookups, MERGE statements and two incomplete packages.
+Where candidates come from:
 
-Not traced: the columns of MERGE statements, columns a script or custom
-component computes, and a query column that cannot be tied to one table. The
-synthetic sample packages record no column mappings, so their data flows are
-reported as unresolved; only their INSERT ... SELECT statements are traced.
+- A column computed by a script, custom or text mining component: the
+  component's code is not readable from the package, but the columns it reads
+  are. Example from a real package: `RowHash`, computed by a custom "Row Hash"
+  component, lists the columns that component reads as possible sources.
+- A query column that is not qualified with a table, in a query that reads
+  several tables: it comes from one of them, and all are listed.
+- A lookup on a cache connection that is filled in more than one place.
+
+A candidate is never reported as a source, and `modernizer column-impact`
+prints certain and possible dependencies separately. The output is
+deterministic: the same packages always give the same file, byte for byte.
+
+On the 105 distinct real packages there are 1,041 target columns:
+
+| Outcome | Columns | Share |
+|---|---|---|
+| Traced to source columns, or constant | 713 | 68.5 % |
+| Ends at a stored procedure result | 302 | 29.0 % |
+| Candidates listed, needs verification | 12 | 1.2 % |
+| Unresolved | 14 | 1.3 % |
+
+The 14 unresolved columns come from a script component that produces rows
+without reading any column, and from two incomplete packages whose data flows
+have no source. MERGE statements are traced through their UPDATE and INSERT
+branches, and a cache lookup is followed to the flow that fills the cache.
+
+The synthetic sample packages record no column mappings, so their data flows
+are reported as unresolved; their INSERT ... SELECT and MERGE statements are
+traced.
 
 ## Status and evidence
 
@@ -254,7 +283,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 169 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 173 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 

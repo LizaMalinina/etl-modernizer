@@ -56,7 +56,8 @@ def cmd_assess(a):
     print(f"{len(gen.models)} draft models in {proj}")
     print(f"reconciliation: {len(recon)} query pairs and a runbook in {out / 'reconciliation'}")
     print(f"column lineage: {col['columns']} target columns, {col['traced_to_source_columns']} traced to source columns, "
-          f"{col['ends_at_procedure']} end at a stored procedure, {col['partly_unresolved'] + col['unresolved']} partly or fully unresolved")
+          f"{col['ends_at_procedure']} end at a stored procedure, {col['needs_verification']} with candidates to verify, "
+          f"{col['partly_unresolved'] + col['unresolved']} partly or fully unresolved")
     print(f"crypto inventory: {len(rows)} entries, " + ", ".join(f"{p}: {sum(1 for r in rows if r['priority'] == p)}" for p in ("P0", "P1", "P2", "P2?", "P3") if any(r['priority'] == p for r in rows)))
     print(f"report: {out / 'report.html'}")
 
@@ -100,10 +101,14 @@ def cmd_reconcile_queries(a):
 
 
 def cmd_column_impact(a):
-    hits = collineage.impact(collineage.column_lineage(parse_folder(a.folder)), a.column)
-    print(f"{len(hits)} target column(s) depend on {a.column}:")
-    for table, column in hits:
+    certain, possible = collineage.impact(collineage.column_lineage(parse_folder(a.folder)), a.column)
+    print(f"{len(certain)} target column(s) depend on {a.column}:")
+    for table, column in certain:
         print(f"  {table}.{column}")
+    if possible:
+        print(f"{len(possible)} more may depend on it (the package does not say for certain; verify manually):")
+        for table, column in possible:
+            print(f"  {table}.{column}")
 
 
 def main(argv=None):
