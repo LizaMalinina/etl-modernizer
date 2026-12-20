@@ -83,10 +83,10 @@ def test_real_package_pairs_use_the_old_table_column_names(tmp_path):
     gen = Generator(pk, assess(pk), "duckdb").run()
     gen.write(tmp_path / "p")
     reconcile.write(gen, tmp_path / "p", tmp_path / "r")
-    old = (tmp_path / "r" / "old" / "city_staging.sql").read_text(encoding="utf-8")
+    old = (tmp_path / "r" / "old" / "int_city_staging.sql").read_text(encoding="utf-8")
     assert "[WideWorldImportersDW].[Integration].[City_Staging]" in old and "[WWI City ID]" in old
     assert "WWI City ID.sum" in old  # typed from the destination's metadata, so numbers get a sum
-    new = (tmp_path / "p" / "analyses" / "reconciliation" / "reconcile_city_staging.sql").read_text(encoding="utf-8")
+    new = (tmp_path / "p" / "analyses" / "reconciliation" / "reconcile_int_city_staging.sql").read_text(encoding="utf-8")
     assert '"WWI City ID"' in new
 
 
@@ -99,3 +99,35 @@ def test_reconcile_diff_command(tmp_path, capsys):
     with pytest.raises(SystemExit) as e:
         main(["reconcile-diff", str(tmp_path / "old.csv"), str(tmp_path / "bad.csv")])
     assert e.value.code == 1 and "DIFF row_count: old=10 new=9" in capsys.readouterr().out
+
+
+def test_reconcile_queries_command_works_without_a_package(tmp_path, capsys):
+    """The pair can be generated for any two tables, then run and compared."""
+    main(["reconcile-queries", "--old-table", "dw.Orders", "--new-table", "orders_model", "--target", "duckdb", "--out", str(tmp_path),
+          "--columns", "CustomerId:numeric, Full Name:text, Amount:numeric, OrderDate:date, Payload"])
+    assert "5 columns" in capsys.readouterr().out
+    con = duckdb.connect()
+    con.execute("create schema dw")
+    con.execute(f"create table dw.Orders as {ROWS}")
+    con.execute(f"create table orders_model as {ROWS}")
+    old = dict(con.execute(sqlglot.transpile((tmp_path / "old.sql").read_text(encoding="utf-8"), read="tsql", write="duckdb")[0]).fetchall())
+    new = dict(con.execute((tmp_path / "new.sql").read_text(encoding="utf-8")).fetchall())
+    assert old["Amount.sum"] == "30.7500" and "Payload.non_null" in old and reconcile.diff(old, new) == []
+
+
+def test_column_spec_is_validated():
+    assert reconcile.parse_columns("a:numeric, b c:text, d") == [("a", "numeric"), ("b c", "text"), ("d", "other")]
+    with pytest.raises(ValueError):
+        reconcile.parse_columns("a:money")
+
+
+def test_column_classes_are_inferred_for_sql_models_without_guessing():
+    known = {"dwh.stg.orders": {"orderid": "numeric", "customer": "text", "orderdate": "date"}}
+    tree = sqlglot.parse_one(
+        "SELECT o.OrderID, o.Customer AS CustomerName, o.OrderDate, SUM(o.Amount) AS Total, UPPER(o.Customer) AS Shouted, "
+        "CAST(o.Flag AS varchar(5)) AS FlagText, 1 AS One, o.Unknown FROM stg.Orders AS o GROUP BY o.OrderID", read="tsql")
+    got = reconcile.infer_select_classes(tree, "DWH", known)
+    assert got == {"OrderID": "numeric", "CustomerName": "text", "OrderDate": "date", "Total": "numeric", "FlagText": "text", "One": "numeric"}
+    cols, basis = reconcile.model_columns({"cols": ["OrderID", "Shouted"], "col_types": got})
+    assert cols == [("OrderID", "numeric"), ("Shouted", "")] and "1 of 2" in basis
+    assert "OrderID.sum" in reconcile.old_query("DWH.dw.Orders", cols) and "Shouted.sum" not in reconcile.old_query("DWH.dw.Orders", cols)

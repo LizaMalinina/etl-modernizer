@@ -22,13 +22,34 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 
+from .sqlx import is_plain_identifier
+
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
 TEXT = {"str", "wstr"}
 DATE = {"dbDate", "dbTimeStamp", "dbTimeStamp2", "date", "dbTimeStampOffset"}
 
 
+CLASSES = ("numeric", "text", "date", "other")
+
+
 def type_class(dtype):
+    """Check class of a column type: an SSIS type code, or one of the class names themselves."""
+    if dtype in CLASSES:
+        return dtype
     return "numeric" if dtype in NUMERIC else "text" if dtype in TEXT else "date" if dtype in DATE else "other"
+
+
+def parse_columns(spec):
+    """'OrderID:numeric, Customer Name:text, OrderDate:date, Notes' -> [(name, class)]. No class means non-null count only."""
+    out = []
+    for part in spec.split(","):
+        name, _sep, cls = part.strip().rpartition(":") if ":" in part else (part.strip(), "", "other")
+        cls = cls.strip().lower() or "other"
+        if cls not in CLASSES:
+            raise ValueError(f"unknown column class '{cls}' for '{name}': use one of {', '.join(CLASSES)}")
+        if name.strip():
+            out.append((name.strip(), cls))
+    return out
 
 
 def _tsql_ident(name):
@@ -52,8 +73,10 @@ def _checks(column, cls):
 
 def old_query(table, columns):
     """T-SQL for the old table. table: catalog.schema.table; columns: [(name, dtype)]."""
-    cat, schema, name = table.split(".", 2)
-    src = ".".join(_tsql_ident(p) for p in (cat, schema, name)) if cat != "unknown" else ".".join(_tsql_ident(p) for p in (schema, name))
+    parts = table.split(".")
+    if len(parts) == 3 and parts[0] == "unknown":
+        parts = parts[1:]
+    src = ".".join(_tsql_ident(p) for p in parts)
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {src}"]
     for col, dtype in columns:
         for check, old, _new in _checks(col, type_class(dtype)):
@@ -63,17 +86,58 @@ def old_query(table, columns):
     return "\nunion all\n".join(parts) + "\norder by 1;\n"
 
 
-def new_query(model, columns, dialect):
-    """dbt analysis for the new model in the target dialect."""
+def new_query(model, columns, dialect, relation=None):
+    """Query for the new side in the target dialect: a dbt analysis on `model`, or plain SQL on `relation` when given."""
     ref = "zzrefmodelzz"
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {ref}"]
     for col, dtype in columns:
-        ident = exp.to_identifier(col, quoted=not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col)).sql(dialect="postgres")
+        ident = exp.to_identifier(col, quoted=not is_plain_identifier(col)).sql(dialect="postgres")
         for check, _old, new in _checks(col, type_class(dtype)):
             literal = check.replace("'", "''")
             parts.append(f"select '{literal}', cast({new.format(c=ident)} as varchar(60)) from {ref}")
     sql = "\nunion all\n".join(sqlglot.transpile(p, read="postgres", write=dialect)[0] for p in parts) + "\norder by 1\n"
-    return sql.replace(ref, "{{ ref('%s') }}" % model)
+    return sql.replace(ref, relation or "{{ ref('%s') }}" % model)
+
+
+def class_of_sql_type(sql_type):
+    """Check class of a SQL type name such as 'decimal(38,6)', 'varchar' or 'timestamp'."""
+    t = (sql_type or "").lower()
+    if re.match(r"(tiny|small|big)?int|integer|decimal|numeric|double|real|float|money", t):
+        return "numeric"
+    if re.match(r"(n)?(var)?char|text|string", t):
+        return "text"
+    if re.match(r"date|timestamp|datetime", t):
+        return "date"
+    return ""
+
+
+def infer_select_classes(select, catalog, known):
+    """{output column: check class} for a SELECT, where it can be told without guessing.
+
+    known: {'catalog.schema.table' in lower case: {column in lower case: class}}.
+    A column gets a class when it is a plain reference to a column of known
+    class, an aggregate that is always numeric, a literal or a cast. Any other
+    expression is left without a class.
+    """
+    sel = select if isinstance(select, exp.Select) else select.find(exp.Select)
+    if sel is None:
+        return {}
+    tables = {(t.alias or t.name).lower(): f"{catalog}.{t.db or 'dbo'}.{t.name}".lower() for t in sel.find_all(exp.Table) if t.name}
+    out = {}
+    for e in sel.expressions:
+        inner, cls = e.unalias(), ""
+        if isinstance(inner, (exp.Sum, exp.Count, exp.Avg)):
+            cls = "numeric"
+        elif isinstance(inner, exp.Literal):
+            cls = "text" if inner.is_string else "numeric"
+        elif isinstance(inner, (exp.Cast, exp.TryCast)):
+            cls = class_of_sql_type(inner.to.sql())
+        elif isinstance(inner, exp.Column):
+            tid = tables.get(inner.table.lower()) if inner.table else (next(iter(tables.values())) if len(tables) == 1 else None)
+            cls = known.get(tid, {}).get(inner.name.lower(), "")
+        if cls and e.alias_or_name:
+            out[e.alias_or_name] = cls
+    return out
 
 
 def model_columns(m):
@@ -81,7 +145,11 @@ def model_columns(m):
     if m.get("final_cols"):
         return [(ext, m.get("col_types", {}).get(ext, "")) for _pipe, ext in m["final_cols"]], "from the destination's column mapping"
     if m.get("cols"):
-        return [(c, "") for c in m["cols"]], "from the select list; types unknown, so only non-null counts are compared"
+        types = m.get("col_types", {})
+        typed = sum(1 for c in m["cols"] if types.get(c))
+        basis = (f"from the select list; type known for {typed} of {len(m['cols'])} columns, the others are compared on non-null count only"
+                 if typed else "from the select list; types unknown, so only non-null counts are compared")
+        return [(c, types.get(c, "")) for c in m["cols"]], basis
     return [], "column list unknown: only the row count is compared"
 
 
@@ -100,10 +168,15 @@ def write(gen, project_dir, out_dir):
         head = f"-- Reconciliation for {m['name']} against {m['table']} (columns {basis}).\n"
         (out_dir / "old" / f"{m['name']}.sql").write_text(
             head + "-- Run on the old SQL Server and save the result as old/" + m["name"] + ".csv.\n" + old_query(m["table"], cols), encoding="utf-8")
-        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").write_text(
-            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m["name"] + ".csv.\n"
-            + new_query(m["name"], cols, gen.dialect), encoding="utf-8")
         caveats = []
+        try:
+            new_sql = new_query(m["name"], cols, gen.dialect)
+        except Exception as e:  # one odd column name must not stop the whole assessment
+            new_sql = new_query(m["name"], [], gen.dialect)
+            caveats.append(f"new-side query has the row count only: its column checks could not be written ({type(e).__name__})")
+        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").write_text(
+            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m["name"] + ".csv.\n" + new_sql,
+            encoding="utf-8")
         if m["rank"] == 2:
             caveats.append("model needs manual work: expect differences until its TODOs are resolved")
         if m.get("gap_cols"):
@@ -120,7 +193,7 @@ def write(gen, project_dir, out_dir):
 
 
 def runbook():
-    """The cutover runbook shipped with the package (docs/reconciliation-runbook.md in the repository)."""
+    """The cutover runbook shipped with the package (src/modernizer/reconciliation-runbook.md in the repository)."""
     return (Path(__file__).parent / "reconciliation-runbook.md").read_text(encoding="utf-8")
 
 
@@ -129,30 +202,37 @@ def _norm(value):
     if v.upper() in ("", "NULL", "NONE"):
         return None
     try:
-        return Decimal(v)
+        d = Decimal(v)
     except InvalidOperation:
         return v
+    return d if d.is_finite() else v
 
 
 def read_result(path):
     """{check_name: value} from a CSV with the two result columns (header optional)."""
+    raw = Path(path).read_bytes()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    delimiter = max(",;\t|", key=first.count) if first else ","  # sqlcmd, SSMS and client tools export differently
     out = {}
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        for row in csv.reader(f):
-            if len(row) >= 2 and row[0].strip().lower() != "check_name":
-                out[row[0].strip()] = row[1]
+    for row in csv.reader(text.splitlines(), delimiter=delimiter):
+        if len(row) >= 2 and row[0].strip().lower() != "check_name":
+            out[row[0].strip()] = row[1]
     return out
 
 
 def diff(old, new, tolerance=Decimal("0")):
-    """Compare two {check: value} results. Returns [(check, old, new)] for every difference."""
+    """Compare two {check: value} results. Returns [(check, old, new)] for every difference.
+
+    The tolerance applies to sums only. Counts, lengths and dates must be equal.
+    """
     out = []
     for check in sorted(set(old) | set(new)):
         a, b = _norm(old.get(check)), _norm(new.get(check))
         if check not in old or check not in new:
             out.append((check, old.get(check, "<missing>"), new.get(check, "<missing>")))
         elif isinstance(a, Decimal) and isinstance(b, Decimal):
-            if abs(a - b) > tolerance:
+            if abs(a - b) > (tolerance if check.endswith(".sum") else 0):
                 out.append((check, old[check], new[check]))
         elif a != b:
             out.append((check, old[check], new[check]))

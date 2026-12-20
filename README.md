@@ -17,7 +17,7 @@ Python 3.11 to 3.13 (tested on 3.11 and 3.13).
 | Output | What it is |
 | --- | --- |
 | `out/report.html` | One-page assessment: size, effort range, migration order, manual hotspots, lineage, crypto findings |
-| `out/dbt_project/` | Draft dbt project: sources, staging and mart models, tests, snapshots, `MIGRATION_NOTES.md` |
+| `out/dbt_project/` | Draft dbt project: sources, one staging model per source table, intermediate and mart models, tests, snapshots, `MIGRATION_NOTES.md` |
 | `out/reconciliation/` | Per model, a query for the old table; `RUNBOOK.md`; `models.csv` |
 | `out/dbt_project/analyses/reconciliation/` | Per model, the matching query for the new model |
 | `out/crypto_inventory.csv` | Every connection with its exposure and a priority |
@@ -30,7 +30,9 @@ Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `d
 
 | SSIS | dbt |
 | --- | --- |
-| OLE DB / ADO.NET source (table or query) | `source()` or `ref()`, T-SQL transpiled to the target dialect |
+| OLE DB / ADO.NET source (table or query) | `ref()` to a staging model or to the model that loads the table; T-SQL transpiled to the target dialect |
+| Each table read from a source system | one thin staging model `stg_<source>__<table>`, the only place a `source()` is read |
+| Each table the estate loads | `dim_*` / `fct_*` in `marts` when the table is named as a dimension or fact, otherwise `int_*` in `intermediate` |
 | Lookup | join chosen from the package: inner join when unmatched rows are redirected, anti-join for the no-match output, left join plus a `relationships` test otherwise |
 | Derived column, conditional split, data conversion | select expressions and where clauses; SSIS expressions translated, flagged with a reason when not certain |
 | Aggregate, union all | group by, union all |
@@ -50,7 +52,7 @@ instead of generating SQL that fails.
 
 ## What it does not convert
 
-Each of these is counted, scored and listed as manual work. Nothing is skipped.
+Each of these is counted, scored and listed as manual work rather than dropped. Known gaps in that promise are listed under limits.
 
 - Script tasks, script components, OLE DB commands, custom tasks and custom
   pipeline components.
@@ -82,7 +84,9 @@ text form of numbers and dates differ between SQL Server and the target.
 modernizer reconcile-diff old/fct_sales.csv new/fct_sales.csv --tolerance 0.01
 ```
 
-prints every check that differs and exits with status 1 if there is one. The
+prints every check that differs and exits with status 1 if there is one, or if
+either file has no `row_count` check (an empty or unreadable result). The
+tolerance applies to sums only. The
 cutover procedure is in [`src/modernizer/reconciliation-runbook.md`](src/modernizer/reconciliation-runbook.md),
 which is also written to `out/reconciliation/RUNBOOK.md`.
 
@@ -177,7 +181,12 @@ at pinned commits.
   matching, not a parse.
 - **Expression coverage is narrow.** The corpus has 95 data flow expressions
   but only 15 distinct ones. Functions outside the tested list are flagged, not
-  guessed.
+  guessed. Translations are executed on DuckDB only; for Fabric they are
+  checked to be T-SQL (DATEADD, bit, varchar lengths) but not run.
+- **Not everything is caught yet.** `SELECT ... INTO` is scored as a query and
+  produces no model; three-part table names lose their database; project
+  connection files that cannot be read are ignored without a message. These are
+  tracked as issues.
 - **Real-package SQL runs on empty tables only.** The demo builds the synthetic
   estate with data. Models from the real packages are built on DuckDB against
   empty stand-in tables, so validity is checked and results are not. Nothing
@@ -194,8 +203,11 @@ at pinned commits.
   when its name, its connection or the output feeding it says so (reject,
   error, invalid, no match and similar), or when a lookup's no-match output
   feeds it. Everything else is treated as an export.
-- **Generated projects do not follow the reference naming rules** (#4): models
-  are named after the tables they replace.
+- **Generated projects follow the layering rules, not all standards.** A
+  generated project passes the naming and layering rules (N01 to N03, L01, L02)
+  of the standards checker in the companion repository dbt-reference-warehouse.
+  It keeps the old tables' column names on purpose, so that reconciliation
+  lines up, and drafts have no contracts or column descriptions.
 - It reads package files only. Row volumes, runtimes and data quality are
   invisible to it.
 - The live TLS scan must run on a machine with OpenSSL 3.5+, otherwise it
@@ -206,12 +218,12 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 125 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 159 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 
-The demo ends with `PASS=17 WARN=1`; the warning is the reject-row test firing
-on purpose. `.github/workflows/tests.yml` runs both on Python 3.11, 3.12 and
+The demo ends with `PASS=26 WARN=1` (19 models, of which 9 are staging models);
+the warning is the reject-row test firing on purpose. `.github/workflows/tests.yml` runs both on Python 3.11, 3.12 and
 3.13 for every pull request.
 
 ```
@@ -233,5 +245,4 @@ secret for 10+ years, P3 is authentication only.
 ## Open work
 
 Tracked as issues, not here: effort calibration (#6), column types for models
-built from Execute SQL tasks (#7), more input formats (#8), reference naming
-rules for generated projects (#4).
+built from Execute SQL tasks (#7), more input formats (#8).

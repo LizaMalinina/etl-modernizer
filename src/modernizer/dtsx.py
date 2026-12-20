@@ -363,8 +363,8 @@ def _read_xml(path):
     vehicle for entity-expansion attacks, so its presence is treated as an error.
     """
     data = Path(path).read_bytes()
-    head = data[:4096]
-    text = head.decode("utf-16", "ignore") if head[:2] in (b"\xff\xfe", b"\xfe\xff") else head.decode("utf-8", "ignore")
+    # the whole file is checked: a declaration may follow a long comment
+    text = data.decode("utf-16", "ignore") if data[:2] in (b"\xff\xfe", b"\xfe\xff") else data.decode("utf-8", "ignore")
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise ValueError("document type declarations are not allowed in a package file")
     return ET.fromstring(data)
@@ -443,9 +443,12 @@ def parse_folder(folder):
     renamed to their path relative to `folder` so that each name is unique.
     """
     folder = Path(folder)
+    files = [folder] if folder.is_file() else sorted(folder.rglob("*.dtsx"))
+    if folder.is_file():
+        folder = folder.parent
     project = {}
     pkgs = []
-    for p in sorted(folder.rglob("*.dtsx")):
+    for p in files:
         if p.parent not in project:
             project[p.parent] = {}
             for cm in sorted(p.parent.glob("*.conmgr")):

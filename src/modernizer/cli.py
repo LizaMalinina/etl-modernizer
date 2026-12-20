@@ -21,7 +21,7 @@ def cmd_assess(a):
     packages = parse_folder(a.folder)
     if not packages:
         raise SystemExit(f"no .dtsx files under {a.folder}")
-    effort = yaml.safe_load(Path(a.effort).read_text()) if a.effort else None
+    effort = yaml.safe_load(Path(a.effort).read_text(encoding="utf-8")) if a.effort else None
     procedures = procs.load(a.procedures) if a.procedures else None
     result = assess(packages, effort, procedures)
     if procedures is not None:
@@ -35,16 +35,16 @@ def cmd_assess(a):
     gen = Generator(packages, result, a.target).run()
     gen.write(proj)
     recon = reconcile.write(gen, proj, out / "reconciliation")
-    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text()) if a.data_lifetime else {}
-    endpoints = (yaml.safe_load(Path(a.endpoints).read_text()) or {}).get("endpoints", []) if a.endpoints else []
+    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text(encoding="utf-8")) if a.data_lifetime else {}
+    endpoints = (yaml.safe_load(Path(a.endpoints).read_text(encoding="utf-8")) or {}).get("endpoints", []) if a.endpoints else []
     rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
     crypto.write_csv(rows, out / "crypto_inventory.csv")
-    (out / "lineage.mmd").write_text(mermaid(result["edges"]) + "\n")
+    (out / "lineage.mmd").write_text(mermaid(result["edges"]) + "\n", encoding="utf-8")
     (out / "report.html").write_text(render(result, gen, rows, a.target, a.title), encoding="utf-8")
     dump = {k: result[k] for k in ("totals", "packages", "items", "edges", "waves", "orchestrators", "hotspots", "effort")}
     dump["models"] = [{k: m[k] for k in ("name", "folder", "package", "task", "table", "rank", "notes")} for m in gen.models]
     dump["crypto"] = rows
-    (out / "assessment.json").write_text(json.dumps(dump, indent=2, default=str))
+    (out / "assessment.json").write_text(json.dumps(dump, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
     t = result["totals"]
     print(f"{t['packages']} packages, {t['tasks']} tasks, {t['points']} complexity points")
     print(f"converted: {t['pct_auto']}% automatic, {t['pct_review']}% needs review, {t['pct_manual']}% manual, {t['pct_outside_dbt']}% outside dbt")
@@ -56,8 +56,8 @@ def cmd_assess(a):
 
 
 def cmd_crypto(a):
-    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text()) if a.data_lifetime else {}
-    endpoints = (yaml.safe_load(Path(a.endpoints).read_text()) or {}).get("endpoints", []) if a.endpoints else []
+    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text(encoding="utf-8")) if a.data_lifetime else {}
+    endpoints = (yaml.safe_load(Path(a.endpoints).read_text(encoding="utf-8")) or {}).get("endpoints", []) if a.endpoints else []
     packages = parse_folder(a.ssis) if a.ssis else []
     rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
     crypto.write_csv(rows, a.out)
@@ -68,12 +68,29 @@ def cmd_crypto(a):
 
 def cmd_reconcile_diff(a):
     from decimal import Decimal
-    diffs = reconcile.diff(reconcile.read_result(a.old), reconcile.read_result(a.new), Decimal(a.tolerance))
+    try:
+        tolerance = Decimal(a.tolerance)
+    except Exception:
+        raise SystemExit(f"--tolerance must be a number, got '{a.tolerance}'")
+    old, new = reconcile.read_result(a.old), reconcile.read_result(a.new)
+    for side, path, result in (("old", a.old, old), ("new", a.new, new)):
+        if "row_count" not in result:  # an empty or unreadable file must not look like a match
+            raise SystemExit(f"{path}: no row_count check found in the {side} result; expected two columns, check_name and check_value")
+    diffs = reconcile.diff(old, new, tolerance)
     for check, old, new in diffs:
         print(f"DIFF {check}: old={old} new={new}")
     print(f"{len(diffs)} difference(s)")
     if diffs:
         raise SystemExit(1)
+
+
+def cmd_reconcile_queries(a):
+    cols = reconcile.parse_columns(a.columns)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "old.sql").write_text(reconcile.old_query(a.old_table, cols), encoding="utf-8")
+    (out / "new.sql").write_text(reconcile.new_query("", cols, a.target, relation=a.new_table), encoding="utf-8")
+    print(f"wrote {out / 'old.sql'} (T-SQL, {a.old_table}) and {out / 'new.sql'} ({a.target}, {a.new_table}); {len(cols)} columns")
 
 
 def main(argv=None):
@@ -97,6 +114,13 @@ def main(argv=None):
     c.add_argument("--keys")
     c.add_argument("--out", default="crypto_inventory.csv")
     c.set_defaults(func=cmd_crypto)
+    q = sub.add_parser("reconcile-queries", help="write a reconciliation query pair for any old table and new table; no SSIS package needed")
+    q.add_argument("--old-table", required=True, help="old SQL Server table, for example DWH.dw.FactSales")
+    q.add_argument("--new-table", required=True, help="new table or view as it is written on the target, for example analytics.fct_sales")
+    q.add_argument("--columns", required=True, help='columns to compare with their class: "OrderID:numeric, Customer Name:text, OrderDate:date, Notes"')
+    q.add_argument("--target", default="fabric", choices=TARGETS)
+    q.add_argument("--out", default="reconciliation")
+    q.set_defaults(func=cmd_reconcile_queries)
     d = sub.add_parser("reconcile-diff", help="compare the saved results of an old-side and a new-side reconciliation query")
     d.add_argument("old", help="CSV with check_name, check_value from the old table")
     d.add_argument("new", help="CSV with check_name, check_value from the new model")

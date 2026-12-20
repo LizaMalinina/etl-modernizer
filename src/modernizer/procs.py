@@ -12,14 +12,17 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-CREATE = re.compile(r"create\s+(?:or\s+alter\s+)?proc(?:edure)?\s+((?:\[[^\]]+\]|\w+)(?:\s*\.\s*(?:\[[^\]]+\]|\w+))?)", re.I)
-CALL = re.compile(r"^\s*(?:exec|execute)\s+(?:@\w+\s*=\s*)?((?:\[[^\]]+\]|\w+)(?:\s*\.\s*(?:\[[^\]]+\]|\w+))*)", re.I)
+CREATE = re.compile(r"(?:create(?:\s+or\s+alter)?|alter)\s+proc(?:edure)?\s+((?:\[[^\]]+\]|\w+)(?:\s*\.\s*(?:\[[^\]]+\]|\w+)){0,2})", re.I)
+CALL = re.compile(r"(?:^|;)\s*(?:exec|execute)\s+(?:@\w+\s*=\s*)?((?:\[[^\]]+\]|\w+)(?:\s*\.\s*(?:\[[^\]]+\]|\w+))*)", re.I)
 PATTERNS = {  # what is counted in a body, after comments and string literals are removed
     # writes to temp tables and table variables are working storage, not data changes
     "insert": r"\binsert\b(?!\s+(?:into\s+)?[#@])",
     "update": r"\bupdate\b(?!\s+statistics)(?!\s+[#@])",
     "delete": r"\bdelete\b(?!\s+(?:from\s+)?[#@])",
     "merge": r"\bmerge\b",
+    "truncate": r"\btruncate\s+table\b(?!\s+[#@])",
+    "select_into": r"\binto\s+(?![#@])(?:\[[^\]]+\]|\w+)(?:\s*\.\s*(?:\[[^\]]+\]|\w+))*\s+from\b",
+    "drop": r"\bdrop\s+table\b(?!\s+(?:if\s+exists\s+)?[#@])",
     "select": r"\bselect\b",
     "exec": r"\bexec(?:ute)?\b(?!\s+as\b)",  # not the EXECUTE AS clause
     "cursor": r"\bcursor\b",
@@ -27,7 +30,7 @@ PATTERNS = {  # what is counted in a body, after comments and string literals ar
     "dynamic_sql": r"\bsp_executesql\b|\bexec(?:ute)?\s*\(",
     "temp_table": r"(?:\binto\s+|\btable\s+)#\w+",
 }
-POINTS = {"insert": 3, "update": 3, "delete": 1, "merge": 4, "exec": 2, "cursor": 5, "while": 5, "dynamic_sql": 5, "temp_table": 1}
+POINTS = {"insert": 3, "update": 3, "delete": 1, "merge": 4, "truncate": 1, "select_into": 3, "drop": 1, "exec": 2, "cursor": 5, "while": 5, "dynamic_sql": 5, "temp_table": 1}
 
 
 def normalise(name, default_schema="dbo"):
@@ -40,7 +43,7 @@ def normalise(name, default_schema="dbo"):
 
 def called_procedure(sql):
     """Name of the procedure an EXEC statement calls, normalised, or None."""
-    m = CALL.match(sql or "")
+    m = CALL.search(sql or "")
     return normalise(m.group(1)) if m else None
 
 
@@ -54,7 +57,7 @@ class Procedure:
     @property
     def changes_data(self):
         """True unless the body is a plain query: no data changes, calls, loops, cursors or dynamic SQL."""
-        return any(self.counts.get(k) for k in ("insert", "update", "delete", "merge", "exec", "dynamic_sql", "cursor", "while"))
+        return any(self.counts.get(k) for k in ("insert", "update", "delete", "merge", "truncate", "select_into", "drop", "exec", "dynamic_sql", "cursor", "while"))
 
     @property
     def points(self):
@@ -69,16 +72,16 @@ class Procedure:
 
 
 def _strip(sql):
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    sql = re.sub(r"--[^\n]*", " ", sql)
-    return re.sub(r"'(?:[^']|'')*'", "''", sql)
+    """Blank out string literals and comments in one pass, so that a -- inside a string is not taken for a comment."""
+    return re.sub(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", lambda m: "''" if m.group().startswith("'") else " ", sql, flags=re.S)
 
 
 def load(folder):
     """{normalised name: Procedure} for every CREATE PROCEDURE found under `folder`."""
     out = {}
     for path in sorted(Path(folder).rglob("*.sql")):
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        raw = path.read_bytes()
+        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig", errors="replace")
         clean = _strip(text)
         starts = list(CREATE.finditer(clean))
         for i, m in enumerate(starts):

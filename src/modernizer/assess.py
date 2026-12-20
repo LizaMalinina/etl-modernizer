@@ -19,7 +19,7 @@ WEIGHTS = {
     "destination": (1, "auto", ""),
     "file_destination": (1, "review", "reject file: becomes a warn-level test"),
     "file_export": (2, "review", "rows exported to a file or blob: the model is generated; schedule the export itself outside dbt"),
-    "lookup": (2, "auto", "becomes a left join plus a relationships test"),
+    "lookup": (2, "auto", "becomes a join chosen from the package's no-match setting, plus a relationships test where rows must match"),
     "derived": (1.5, "review", "expressions translated; check each one"),
     "split": (2, "review", "becomes a where clause; rejected rows should become a test"),
     "aggregate": (2, "auto", ""),
@@ -130,7 +130,8 @@ def dest_table(pkg, comp):
     return f"{cat}.{sqlx.norm_table(raw)}" if raw else None
 
 
-REJECT_WORDS = re.compile(r"reject|error|invalid|bad|fail|no.?match|unmatched|quarantine|exception", re.I)
+# whole words only: "Write badges" and "ErrorLog extract" are exports, "Rejects" and "Error rows" are not
+REJECT_WORDS = re.compile(r"\b(?:reject(?:s|ed|ions?)?|invalid|quarantined?|unmatched|no[ _]?match|errors|error[ _](?:rows?|output|file))\b", re.I)
 
 
 def is_reject_path(df, comp):
@@ -139,10 +140,11 @@ def is_reject_path(df, comp):
     Yes when its own name, its connection or the output that feeds it says so,
     or when it is fed by a lookup's no-match output. Everything else is an export.
     """
-    if REJECT_WORDS.search(f"{comp.name} {comp.connection or ''}"):
+    words = lambda text: re.sub(r"[_\W]+", " ", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text or ""))
+    if REJECT_WORDS.search(words(f"{comp.name} {comp.connection or ''}")):
         return True
     for a, o in df.upstream(comp.ref):
-        if REJECT_WORDS.search(o or "") or (df.components[a].kind == "lookup" and "no match" in (o or "").lower()):
+        if REJECT_WORDS.search(words(o)) or (df.components[a].kind == "lookup" and "no match" in (o or "").lower()):
             return True
     return False
 
@@ -186,15 +188,21 @@ def _task_extra(t):
 
 
 def model_name(table, taken):
-    _cat, schema, name = table.split(".", 2)
+    """Name and folder of the model that replaces a table, following the staging / intermediate / marts convention.
+
+    Tables named as dimensions or facts become dim_* / fct_* in marts. Every
+    other table the estate loads, including the old staging tables, becomes an
+    int_* model: staging in dbt is reserved for one thin model per source table,
+    which the generator writes separately.
+    """
+    cat, schema, name = table.split(".", 2)
     n = sqlx.snake(name)
     n = re.sub(r"^fact_", "fct_", n)
-    if schema.lower().startswith(("stg", "stag", "land")):
-        n, folder = f"stg_{n}", "staging"
-    elif n.startswith(("dim_", "fct_")):
-        folder = "marts/core"
+    if n.startswith(("dim_", "fct_")):
+        folder = "marts"
     else:
-        folder = f"marts/{sqlx.snake(schema)}"
+        n = re.sub(r"^(stg|int)_", "", n)
+        n, folder = ("int_export_" if cat == "files" else "int_") + n, "intermediate"
     base, i = n, 2
     while n in taken:
         n, i = f"{base}_{i}", i + 1
@@ -327,12 +335,17 @@ def assess(packages: list[Package], effort=None, procedures=None):
                 deps[p.name].add(written[tb])
     orchestrators = [p.name for p in packages if p.tasks and all(t.kind in ("execute_package", "ftp", "send_mail", "file_system", "sequence", "expression_task") for t in p.tasks)
                      and any(t.kind != "expression_task" for t in p.tasks)]
-    waves, placed = [], set(orchestrators)
+    waves, placed, cycles = [], set(orchestrators), []
     remaining = [p.name for p in packages if p.name not in placed]
     while remaining:
         wave = [n for n in remaining if deps[n] <= placed | set(orchestrators)]
-        if not wave:  # cycle: put the rest in one wave and say so
-            wave = list(remaining)
+        if not wave:
+            # Packages that depend on each other cannot be ordered: they move together. Packages that
+            # only read from the cycle follow in a later wave.
+            def reaches(start, goal, seen):
+                return any(n == goal or (n not in seen and not seen.add(n) and reaches(n, goal, seen)) for n in deps[start] if n in remaining)
+            wave = [n for n in remaining if reaches(n, n, set())] or list(remaining)
+            cycles.append(sorted(wave))
         waves.append(sorted(wave))
         placed |= set(wave)
         remaining = [n for n in remaining if n not in placed]
@@ -378,7 +391,7 @@ def assess(packages: list[Package], effort=None, procedures=None):
         "saving_pct": round(100 * (1 - hours / manual_hours)) if manual_hours else 0,
     }
     hotspots = sorted([i for i in items if i["mode"] == "manual"], key=lambda i: -i["points"])
-    return {"items": items, "writers": writers, "edges": edges, "waves": waves, "orchestrators": orchestrators,
+    return {"items": items, "writers": writers, "edges": edges, "waves": waves, "cycles": cycles, "orchestrators": orchestrators,
             "packages": per_pkg, "totals": totals, "hotspots": hotspots, "effort": effort}
 
 
