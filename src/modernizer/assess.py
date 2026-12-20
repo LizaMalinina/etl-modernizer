@@ -186,15 +186,21 @@ def _task_extra(t):
 
 
 def model_name(table, taken):
-    _cat, schema, name = table.split(".", 2)
+    """Name and folder of the model that replaces a table, following the staging / intermediate / marts convention.
+
+    Tables named as dimensions or facts become dim_* / fct_* in marts. Every
+    other table the estate loads, including the old staging tables, becomes an
+    int_* model: staging in dbt is reserved for one thin model per source table,
+    which the generator writes separately.
+    """
+    cat, schema, name = table.split(".", 2)
     n = sqlx.snake(name)
     n = re.sub(r"^fact_", "fct_", n)
-    if schema.lower().startswith(("stg", "stag", "land")):
-        n, folder = f"stg_{n}", "staging"
-    elif n.startswith(("dim_", "fct_")):
-        folder = "marts/core"
+    if n.startswith(("dim_", "fct_")):
+        folder = "marts"
     else:
-        folder = f"marts/{sqlx.snake(schema)}"
+        n = re.sub(r"^(stg|int)_", "", n)
+        n, folder = ("int_export_" if cat == "files" else "int_") + n, "intermediate"
     base, i = n, 2
     while n in taken:
         n, i = f"{base}_{i}", i + 1

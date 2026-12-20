@@ -64,10 +64,12 @@ def test_generator_all_dialects(estate, tmp_path, dialect):
     pk, r = estate
     g = Generator(pk, r, dialect).run()
     g.write(tmp_path)
-    fct = (tmp_path / "models/marts/core/fct_sales.sql").read_text()
-    assert "{{ ref('dim_customer') }}" in fct and "{{ source('erp_dbo', 'OrderHeader') }}" in fct
+    fct = (tmp_path / "models/marts/fct_sales.sql").read_text()
+    assert "{{ ref('dim_customer') }}" in fct and "{{ ref('stg_erp_dbo__order_header') }}" in fct
+    stg = (tmp_path / "models/staging/erp_dbo/stg_erp_dbo__order_header.sql").read_text()
+    assert "{{ source('erp_dbo', 'OrderHeader') }}" in stg
     assert "zzref" not in "".join(p.read_text() for p in tmp_path.rglob("*.sql"))  # no placeholder leaked
-    dim = (tmp_path / "models/marts/core/dim_product.sql").read_text()
+    dim = (tmp_path / "models/marts/dim_product.sql").read_text()
     assert "incremental" in dim and "NOT EXISTS" not in dim.upper().split("WITH FINAL")[1]
     assert (tmp_path / "snapshots/dim_customer_snapshot.sql").exists()
     assert (tmp_path / "tests/assert_no_load_fact_sales_rejects.sql").exists()
@@ -159,3 +161,21 @@ def test_plaintext_port_is_not_reported_as_tls():
     srv.listen(1)
     row = crypto.scan_endpoint({"host": "127.0.0.1", "port": srv.getsockname()[1]}, timeout=2)
     assert row["protocol"] == "" and "no direct TLS handshake" in row["findings"]
+
+
+def test_generated_project_follows_the_layering_convention(estate, tmp_path):
+    """Names match the layer; only staging models read sources, each exactly one; nothing reads a source table twice over."""
+    import re
+    pk, r = estate
+    g = Generator(pk, r, "duckdb").run()
+    g.write(tmp_path)
+    files = {p.stem: (p.relative_to(tmp_path / "models").parts[0], p.read_text()) for p in (tmp_path / "models").rglob("*.sql")}
+    assert len(files) == len(g.models) + len(g.staging)
+    for name, (layer, sql) in files.items():
+        sources = re.findall(r"\{\{ source\(", sql)
+        if layer == "staging":
+            assert re.fullmatch(r"stg_[a-z0-9_]+__[a-z0-9_]+", name) and len(sources) == 1 and "{{ ref(" not in sql
+        else:
+            assert not sources, name
+            assert (layer == "marts" and name.startswith(("dim_", "fct_"))) or (layer == "intermediate" and name.startswith("int_")), name
+    assert {m["name"] for m in g.models} >= {"dim_customer", "dim_product", "fct_sales", "fct_gl_balance", "int_customer", "int_sales_daily"}

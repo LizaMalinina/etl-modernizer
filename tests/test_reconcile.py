@@ -83,10 +83,10 @@ def test_real_package_pairs_use_the_old_table_column_names(tmp_path):
     gen = Generator(pk, assess(pk), "duckdb").run()
     gen.write(tmp_path / "p")
     reconcile.write(gen, tmp_path / "p", tmp_path / "r")
-    old = (tmp_path / "r" / "old" / "city_staging.sql").read_text(encoding="utf-8")
+    old = (tmp_path / "r" / "old" / "int_city_staging.sql").read_text(encoding="utf-8")
     assert "[WideWorldImportersDW].[Integration].[City_Staging]" in old and "[WWI City ID]" in old
     assert "WWI City ID.sum" in old  # typed from the destination's metadata, so numbers get a sum
-    new = (tmp_path / "p" / "analyses" / "reconciliation" / "reconcile_city_staging.sql").read_text(encoding="utf-8")
+    new = (tmp_path / "p" / "analyses" / "reconciliation" / "reconcile_int_city_staging.sql").read_text(encoding="utf-8")
     assert '"WWI City ID"' in new
 
 

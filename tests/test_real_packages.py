@@ -73,7 +73,7 @@ def test_wide_world_importers_daily_etl():
     kinds = {i["kind"] for i in r["items"]}
     assert {"source_proc", "expression_task", "sql_exec_proc"} <= kinds
     g = Generator([pkg], r, "duckdb").run()
-    city = next(m for m in g.models if m["name"] == "city_staging")
+    city = next(m for m in g.models if m["name"] == "int_city_staging")
     assert city["rank"] == 2  # stored procedure source: manual, never AUTO
     assert any("stored procedure" in n for n in city["notes"])
     body = city["ctes"][0][1]

@@ -41,6 +41,7 @@ class Generator:
         for w in result["writers"]:
             self.by_table.setdefault(w.table, w)
         self.sources = {}
+        self.staging = {}  # (source name, table) -> staging model name
         self.required = defaultdict(set)
         self.models, self.snapshots, self.tests, self.vars = [], [], [], {}
 
@@ -65,9 +66,22 @@ class Generator:
             sname, db = "landing", None
         else:
             sname, db = f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat
+        return "{{ ref('%s') }}" % self.staging_model(sname, db, schema, name)
+
+    def staging_model(self, sname, db, schema, table):
+        """Register a source table and return the name of its staging model.
+
+        Only staging models read sources; everything else refers to the staging model.
+        """
         s = self.sources.setdefault(sname, {"database": db, "schema": schema, "tables": set()})
-        s["tables"].add(name)
-        return "{{ source('%s', '%s') }}" % (sname, name)
+        s["tables"].add(table)
+        if (sname, table) not in self.staging:
+            base = f"stg_{sname}__{sqlx.snake(table)}"
+            name, i = base, 2
+            while name in self.staging.values():
+                name, i = f"{base}_{i}", i + 1
+            self.staging[(sname, table)] = name
+        return self.staging[(sname, table)]
 
     def conv(self, sql, cat, me, notes):
         """T-SQL (text or AST) -> target SQL with refs; records columns other models must provide."""
@@ -325,7 +339,7 @@ class Generator:
             pkg = self.pk[w.package]
             task = w.task_obj or next(t for t in pkg.tasks if t.name == w.task)
             m = {"name": w.model, "folder": w.folder, "package": w.package, "task": w.task, "table": w.table,
-                 "config": {"materialized": "view" if w.folder == "staging" else "table"}, "tests": [], "notes": [], "extras": {}}
+                 "config": {"materialized": "table"}, "tests": [], "notes": [], "extras": {}}
             if w.kind == "dataflow":
                 up = task.dataflow.upstream(w.comp_ref)
                 a, o = up[0] if up else (None, None)
@@ -371,6 +385,7 @@ class Generator:
                             ctes, last, _c, _n, _t, _r, _e = self.build_flow(pkg, t, a, o, name)
                             self.tests.append((name, pkg.name, t.name, c.name, ctes, last))
         self._flag_shared_tables()
+        self._flag_unclassified_leaves()
         self._break_cycles()
         self._flag_self_reads()
         self._fill_gaps()
@@ -387,6 +402,14 @@ class Generator:
                 for m in ms:
                     m["notes"].append(f"{table} is loaded by {len(ms)} tasks, which became models {names}: combine them into one model")
                     m["rank"] = max(m["rank"], 1)
+
+    def _flag_unclassified_leaves(self):
+        """A table that nothing else reads and that is not named as a dimension or fact may be a mart: a person decides."""
+        body = "\n".join(sql for m in self.models for _n, sql in m["ctes"])
+        for m in self.models:
+            if m["folder"] == "intermediate" and "{{ ref('%s') }}" % m["name"] not in body:
+                m["notes"].append("no other model reads this one and its table is not named as a dimension or fact: "
+                                  "if it is consumed directly, rename it dim_* or fct_* and move it to marts")
 
     def _break_cycles(self):
         """dbt cannot build models that depend on each other. SSIS can: a package may read a table,
@@ -406,9 +429,7 @@ class Generator:
             m, cut = by_name[name], []
             for other in sorted(refs[name] & in_cycle):
                 cat, schema, table = by_name[other]["table"].split(".", 2)
-                sname = f"{sqlx.snake(cat)}_{sqlx.snake(schema)}"
-                self.sources.setdefault(sname, {"database": cat, "schema": schema, "tables": set()})["tables"].add(table)
-                jinja = "{{ source('%s', '%s') }}" % (sname, table)
+                jinja = "{{ ref('%s') }}" % self.staging_model(f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat, schema, table)
                 m["ctes"] = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m["ctes"]]
                 cut.append(other)
             if cut:
@@ -503,7 +524,7 @@ class Generator:
             "flags": {"send_anonymous_usage_stats": False},
             # vars are not declared here: every use has the default 'null', so the project compiles before they are set
             "vars": {},
-            "models": {"modernized": {"staging": {"+materialized": "view"}, "marts": {"+materialized": "table"}}},
+            "models": {"modernized": {"staging": {"+materialized": "view"}, "intermediate": {"+materialized": "table"}, "marts": {"+materialized": "table"}}},
         }))
         srcs = []
         for name, s in sorted(self.sources.items()):
@@ -513,8 +534,19 @@ class Generator:
             d["schema"] = s["schema"]
             d["tables"] = [{"name": t} for t in sorted(s["tables"])]
             srcs.append(d)
-        (out / "models" / "_sources.yml").write_text(yaml_dump({"version": 2, "sources": srcs}))
+        (out / "models" / "staging").mkdir(parents=True, exist_ok=True)
+        (out / "models" / "staging" / "_sources.yml").write_text(yaml_dump({"version": 2, "sources": srcs}))
         by_folder = defaultdict(list)
+        # one thin staging model per source table: the only place a source is read
+        for (sname, table), name in sorted(self.staging.items(), key=lambda kv: kv[1]):
+            folder = out / "models" / "staging" / sname
+            folder.mkdir(parents=True, exist_ok=True)
+            where = ".".join(x for x in (self.sources[sname]["database"], self.sources[sname]["schema"], table) if x)
+            (folder / f"{name}.sql").write_text(
+                f"-- Generated by etl-modernizer: staging model of source table {where}.\n"
+                "-- Rename and type its columns here. Joins, filters and business rules belong in intermediate models.\n\n"
+                f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
+            by_folder[f"staging/{sname}"].append({"name": name, "description": f"Staging model of source table {where}: one row per source row, no logic."})
         for m in self.models:
             folder = out / "models" / m["folder"]
             folder.mkdir(parents=True, exist_ok=True)
