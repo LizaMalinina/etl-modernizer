@@ -22,7 +22,7 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 
-from .sqlx import is_plain_identifier
+from .sqlx import TableId, is_plain_identifier
 
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
 TEXT = {"str", "wstr"}
@@ -73,7 +73,7 @@ def _checks(column, cls):
 
 def old_query(table, columns):
     """T-SQL for the old table. table: catalog.schema.table; columns: [(name, dtype)]."""
-    parts = table.split(".")
+    parts = list(TableId.parse(table)) if table.count(".") >= 2 else table.split(".")
     if len(parts) == 3 and parts[0] == "unknown":
         parts = parts[1:]
     src = ".".join(_tsql_ident(p) for p in parts)

@@ -128,8 +128,7 @@ def _table_name(catalog, table):
 
 def _reference_table(catalog, raw):
     """A table named in a component property: [db].[schema].[table], [schema].[table] or [table]."""
-    parts = [x.strip('[]"` ') for x in re.split(r"\.(?![^\[]*\])", raw.strip()) if x.strip('[]"` ')]
-    return ".".join(parts[-3:]) if len(parts) >= 3 else f"{catalog}.{sqlx.norm_table(raw)}"
+    return sqlx.table_id(catalog, sqlx.written_name(raw))
 
 
 def tree_column_trace(tree, column, catalog, what):
@@ -478,8 +477,8 @@ def _insert_exec_rows(pkg, task, cat, raw):
     target, columns, procedure = sqlx.insert_exec(raw)
     name = normalise(procedure)
     if not columns:
-        return _untraced(pkg, task, f"{cat}.{target}", f"INSERT ... EXEC without a column list: loaded from the result of procedure {name}")
-    return [_row(pkg.name, task.name, f"{cat}.{target}", column, Trace(sources={f"procedure {name}.result column {i + 1}"}))
+        return _untraced(pkg, task, sqlx.table_id(cat, target), f"INSERT ... EXEC without a column list: loaded from the result of procedure {name}")
+    return [_row(pkg.name, task.name, sqlx.table_id(cat, target), column, Trace(sources={f"procedure {name}.result column {i + 1}"}))
             for i, column in enumerate(columns)]
 
 
@@ -673,7 +672,7 @@ def column_lineage(packages):
                 cat = catalog_of(pkg.connections.get(task.connection))
                 for kind, target, _srcs, ast, raw in sqlx.classify(task.sql):
                     if kind in STATEMENT_TRACERS and target and ast is not None:
-                        rows += STATEMENT_TRACERS[kind](pkg, task, cat, f"{cat}.{target}", ast)
+                        rows += STATEMENT_TRACERS[kind](pkg, task, cat, sqlx.table_id(cat, target), ast)
                     elif kind == "insert_exec":
                         rows += _insert_exec_rows(pkg, task, cat, raw)
     return rows

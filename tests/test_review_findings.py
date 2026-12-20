@@ -1,4 +1,5 @@
 """Regression tests for defects found by an independent review. Each test names the input that used to go wrong."""
+import re
 from decimal import Decimal
 from pathlib import Path
 
@@ -199,3 +200,39 @@ def test_insert_exec_is_scored_as_manual_work_and_an_aliased_update_names_the_re
 def test_a_select_into_a_temporary_table_is_not_a_model():
     result = assess([sql_package("select a into #work from stg.S")])
     assert [i["kind"] for i in result["items"]] == ["sql_select"] and result["writers"] == []
+
+
+def test_a_table_id_is_split_from_the_right_and_a_written_catalog_wins():
+    assert sqlx.TableId.parse("A.B.dw.FactOrders") == ("A.B", "dw", "FactOrders")  # a catalog may contain dots
+    assert str(sqlx.TableId("DWH", "dw", "T")) == "DWH.dw.T" and sqlx.TableId.parse("DWH.dw.T").in_catalog == "dw.T"
+    assert sqlx.table_id("DWH", "dw.T") == "DWH.dw.T" and sqlx.table_id("DWH", "Sales.dbo.Orders") == "Sales.dbo.Orders"
+    assert sqlx.written_name("[Other].[dbo].[T]") == "Other.dbo.T" and sqlx.written_name("[dw].[T]") == "dw.T" and sqlx.written_name("T") == "dbo.T"
+
+
+def test_tables_in_other_databases_keep_their_database(tmp_path):
+    """One query reads two other databases, on a connection whose own database name contains a dot."""
+    from modernizer.assess import mermaid
+    from modernizer.dtsx import Connection, Package, Task
+    sql = "insert into dw.FactOrders (a, b) select o.a, c.b from Sales.dbo.Orders o join CRM.dbo.Cust c on o.id = c.id join stg.Local l on l.id = o.id"
+    packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=A.B;")}, [Task("t", "Load", "sql", "", sql=sql, connection="DWH")], [])]
+    result = assess(packages)
+    assert sorted(e["src"] for e in result["edges"]) == ["A.B.stg.Local", "CRM.dbo.Cust", "Sales.dbo.Orders"]
+    assert [(w.table, w.model) for w in result["writers"]] == [("A.B.dw.FactOrders", "fct_orders")]
+    chart = mermaid(result["edges"])
+    assert "subgraph A_B[A.B]" in chart and 'A_B_dw_FactOrders["dw.FactOrders"]' in chart and "subgraph Sales[Sales]" in chart
+    Generator(packages, result, "duckdb").run().write(tmp_path)
+    sources = (tmp_path / "models" / "staging" / "_sources.yml").read_text(encoding="utf-8")
+    for database, schema in (("A.B", "stg"), ("CRM", "dbo"), ("Sales", "dbo")):
+        assert re.search(rf"database: {re.escape(database)}\s+schema: {schema}", sources), (database, schema)
+    model = (tmp_path / "models" / "marts" / "fct_orders.sql").read_text(encoding="utf-8")
+    assert "ref('stg_sales_dbo__orders')" in model and "ref('stg_crm_dbo__cust')" in model and "ref('stg_a_b_stg__local')" in model
+    assert "[A.B].[dw].[FactOrders]" in reconcile.old_query("A.B.dw.FactOrders", [("a", "int")])
+
+
+def test_a_destination_in_another_database_keeps_it():
+    from modernizer.assess import dest_table
+    from modernizer.dtsx import Connection, Package
+    pkg = Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [], [])
+    there = Component("D", "D", "destination", "", {"OpenRowset": "[Archive].[dbo].[Orders]"}, "DWH", [], [])
+    here = Component("D", "D", "destination", "", {"OpenRowset": "[dw].[Orders]"}, "DWH", [], [])
+    assert dest_table(pkg, there) == "Archive.dbo.Orders" and dest_table(pkg, here) == "DWH.dw.Orders"

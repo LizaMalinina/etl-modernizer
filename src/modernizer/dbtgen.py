@@ -65,7 +65,7 @@ class Generator:
         w = self.by_table.get(tid)
         if w is not None:
             return "{{ this }}" if w.model == me else "{{ ref('%s') }}" % w.model
-        cat, schema, name = tid.split(".", 2)
+        cat, schema, name = sqlx.TableId.parse(tid)
         if cat == "files":
             sname, db = "landing", None
         else:
@@ -83,7 +83,7 @@ class Generator:
                         if c.kind == "destination" and c.col_map:
                             raw = c.props.get("OpenRowset") or c.props.get("TableOrViewName")
                             if raw:
-                                tid = f"{catalog_of(pkg.connections.get(c.connection))}.{sqlx.norm_table(raw)}".lower()
+                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(raw)).lower()
                                 known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
             self._known_classes = known
         return self._known_classes
@@ -108,12 +108,12 @@ class Generator:
         try:
             tree = sqlglot.parse_one(sql, read="tsql") if isinstance(sql, str) else sql
             for tname, cols in sqlx.columns_by_table(tree).items():
-                w = self.by_table.get(f"{cat}.{tname}")
+                w = self.by_table.get(sqlx.table_id(cat, tname))
                 if w is not None and w.model != me:
                     self.required[w.model] |= cols
         except Exception:
             tree = sql
-        out, n, params = sqlx.to_dbt_sql(tree, lambda t: self.resolve(f"{cat}.{t}", me), self.dialect, param_prefix=me)
+        out, n, params = sqlx.to_dbt_sql(tree, lambda t: self.resolve(sqlx.table_id(cat, t), me), self.dialect, param_prefix=me)
         notes += n
         self.conv_failed = any(x.startswith(("could not parse", "could not transpile")) for x in n)
         for p in params:
@@ -460,7 +460,7 @@ class Generator:
         for name in sorted(in_cycle):
             m, cut = by_name[name], []
             for other in sorted(refs[name] & in_cycle):
-                cat, schema, table = by_name[other]["table"].split(".", 2)
+                cat, schema, table = sqlx.TableId.parse(by_name[other]["table"])
                 jinja = "{{ ref('%s') }}" % self.staging_model(f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat, schema, table)
                 m["ctes"] = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m["ctes"]]
                 cut.append(other)
@@ -502,7 +502,7 @@ class Generator:
                 first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols)])
             # insert-only-new-keys pattern: NOT EXISTS (select .. from <target> where target.k = src.k)
             where = first.args.get("where")
-            tgt_name = w.table.split(".", 1)[1]
+            tgt_name = sqlx.TableId.parse(w.table).in_catalog
             if where is not None:
                 parts = list(where.this.flatten()) if isinstance(where.this, exp.And) else [where.this]
                 keep = []

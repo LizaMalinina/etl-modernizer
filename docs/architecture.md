@@ -29,9 +29,6 @@ These were counted by an independent review, not estimated.
   `AggregationType`, `JoinType`, `ColumnType` and the lineage-id pattern. The
   parser already normalises some facts (`lookup_no_match`, access modes, column
   mappings, input types); lookups, aggregates and conversions should follow.
-- **Table identities are strings** (`catalog.schema.table`) split in nine
-  places. A catalog name that contains a dot breaks them, and three-part names
-  inside SQL lose their catalog.
 - **Records are untyped.** Assessment items and generated models are
   dictionaries that several modules read and change.
 - **Rendering and writing are one step.** `Generator.write` builds the text of
@@ -40,9 +37,12 @@ These were counted by an independent review, not estimated.
 
 ## Refactors, smallest first
 
-Tracked as issues; none is done yet.
+Tracked as issues.
 
-1. A `TableId` type instead of string ids.
+1. Done: `sqlx.TableId` is the one place a table id is split, and
+   `sqlx.table_id` the one place it is built from a name in SQL, so a catalog
+   written in a query is kept and a catalog may contain dots. Ids are still
+   passed around as strings (they are dictionary keys and report text).
 2. Typed facts from the parser (`LookupSpec`, `AggregateSpec`, what a component
    reads and writes), so that nothing outside `dtsx.py` reads a property name.
 3. A `Model` dataclass and a `render_model()` that returns text.

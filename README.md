@@ -264,10 +264,9 @@ at pinned commits.
   but only 15 distinct ones. Functions outside the tested list are flagged, not
   guessed. Translations are executed on DuckDB only; for Fabric they are
   checked to be T-SQL (DATEADD, bit, varchar lengths) but not run.
-- **Not everything is caught yet.** In the assessment and the generated models,
-  three-part table names lose their database (the column lineage keeps it);
-  project connection files that cannot be read are ignored without a message.
-  These are tracked as issues.
+- **Not everything is caught yet.** Project connection files that cannot be
+  read are ignored without a message. A schema or table name that contains a
+  dot is not supported (a database name may). These are tracked as issues.
 - **Real-package SQL runs on empty tables only.** The demo builds the synthetic
   estate with data. Models from the real packages are built on DuckDB against
   empty stand-in tables, so validity is checked and results are not. Nothing
@@ -299,7 +298,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 203 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 206 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 

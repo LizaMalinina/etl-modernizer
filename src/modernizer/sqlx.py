@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 import sqlglot
 from sqlglot import exp
@@ -44,12 +45,56 @@ def render_type(sql_type, dialect):
     return dt.sql(dialect=dialect)
 
 
+class TableId(NamedTuple):
+    """A table as catalog.schema.table.
+
+    Everywhere outside this class a table is that string: it is a dictionary key and
+    it is what the reports show. The string is split from the right, so a catalog
+    may contain dots; a schema or table name that contains a dot is not supported.
+    """
+    catalog: str
+    schema: str
+    name: str
+
+    def __str__(self):
+        return f"{self.catalog}.{self.schema}.{self.name}"
+
+    @property
+    def in_catalog(self):
+        """schema.table: the name inside its catalog."""
+        return f"{self.schema}.{self.name}"
+
+    @classmethod
+    def parse(cls, text):
+        catalog, schema, name = text.rsplit(".", 2)
+        return cls(catalog, schema, name)
+
+
+def table_id(default_catalog, name):
+    """The id of a table named in SQL or in a component property.
+
+    `name` is schema.table, or catalog.schema.table when the catalog was written
+    out: that catalog wins over the connection's.
+    """
+    return name if name.count(".") >= 2 else f"{default_catalog}.{name}"
+
+
+def _name_parts(raw):
+    return [p.strip('[]"` ') for p in re.split(r"\.(?![^\[]*\])", raw.strip()) if p.strip('[]"` ')]
+
+
 def norm_table(raw, default_schema="dbo"):
     """'[dw].[DimCustomer]' -> 'dw.DimCustomer' (schema.table, original case)."""
-    parts = [p.strip('[]"` ') for p in re.split(r"\.(?![^\[]*\])", raw.strip()) if p.strip('[]"` ')]
+    parts = _name_parts(raw)
     if len(parts) == 1:
         return f"{default_schema}.{parts[0]}"
     return ".".join(parts[-2:])
+
+
+def written_name(raw, default_schema="dbo"):
+    """Like norm_table, but keeps the catalog when the name has one: '[Other].[dbo].[T]' -> 'Other.dbo.T'."""
+    parts = _name_parts(raw)
+    return ".".join(parts[-3:]) if len(parts) >= 3 else norm_table(raw, default_schema)
 
 
 def _is_temp(t: exp.Table):
@@ -58,7 +103,8 @@ def _is_temp(t: exp.Table):
 
 
 def _tname(t: exp.Table):
-    return f"{t.db or 'dbo'}.{t.name}"
+    """schema.table, or catalog.schema.table when the SQL names the catalog."""
+    return f"{t.catalog}.{t.db or 'dbo'}.{t.name}" if t.catalog else f"{t.db or 'dbo'}.{t.name}"
 
 
 INSERT_EXEC = re.compile(r"^\s*insert\s+(?:into\s+)?(?P<table>[^\s(]+)\s*(?:\((?P<columns>[^)]*)\))?\s*exec(?:ute)?\s+(?P<procedure>[^\s(;]+)", re.I)
@@ -70,7 +116,7 @@ def insert_exec(sql):
     if not m:
         return None
     columns = [c.strip().strip('[]"` ') for c in (m.group("columns") or "").split(",") if c.strip()]
-    return norm_table(m.group("table")), columns, m.group("procedure")
+    return written_name(m.group("table")), columns, m.group("procedure")
 
 
 def _update_target(statement):
@@ -269,7 +315,7 @@ def select_columns(tree):
 
 
 def columns_by_table(tree):
-    """{'schema.table': {column names referenced}} for tables in a query (best effort)."""
+    """{table name as written (see table_id): {column names referenced}} for tables in a query (best effort)."""
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
     tables = [t for t in tree.find_all(exp.Table) if t.name and t.name not in ctes]
     out = {}
