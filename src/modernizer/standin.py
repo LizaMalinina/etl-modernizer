@@ -50,10 +50,10 @@ def _from_query(cols, cat, sql, typed=None):
     star = any(isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for s in tree.find_all(exp.Select) for e in s.expressions)
     for table, names in by_table.items():
         for n in names:
-            _add(cols, f"{cat}.{table}", n, typed.get(n.lower(), ""))
+            _add(cols, sqlx.table_id(cat, table), n, typed.get(n.lower(), ""))
         if star and len(by_table) == 1:  # select * from one table: the output columns are the table's columns
             for n, dt in typed.items():
-                _add(cols, f"{cat}.{table}", n, dt)
+                _add(cols, sqlx.table_id(cat, table), n, dt)
 
 
 def source_columns(packages):

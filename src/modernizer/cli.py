@@ -33,7 +33,10 @@ def cmd_assess(a):
     out.mkdir(parents=True, exist_ok=True)
     proj = out / "dbt_project"
     shutil.rmtree(proj, ignore_errors=True)
-    gen = Generator(packages, result, a.target).run()
+    table_classes, unread = reconcile.classes_from_ddl(a.ddl) if a.ddl else ({}, 0)
+    if a.ddl:
+        print(f"table definitions: {len(table_classes)} tables read from {a.ddl}" + (f"; {unread} batch(es) could not be parsed" if unread else ""))
+    gen = Generator(packages, result, a.target, table_classes).run()
     gen.write(proj)
     recon = reconcile.write(gen, proj, out / "reconciliation")
     col_rows = collineage.column_lineage(packages)
@@ -132,6 +135,7 @@ def main(argv=None):
     s.add_argument("--endpoints", help="YAML list of TLS endpoints to scan live")
     s.add_argument("--keys", help="folder with certificate (.pem/.crt) and SSH public key (.pub) files")
     s.add_argument("--procedures", help="folder with stored procedure source (.sql): calls are sized from the procedure bodies")
+    s.add_argument("--ddl", help="CREATE TABLE scripts (.sql file or folder): column types for the reconciliation checks of models built from SQL")
     s.add_argument("--title", default="SSIS migration assessment")
     s.set_defaults(func=cmd_assess)
     c = sub.add_parser("crypto", help="crypto dependency inventory only")

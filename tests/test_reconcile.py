@@ -124,10 +124,84 @@ def test_column_spec_is_validated():
 def test_column_classes_are_inferred_for_sql_models_without_guessing():
     known = {"dwh.stg.orders": {"orderid": "numeric", "customer": "text", "orderdate": "date"}}
     tree = sqlglot.parse_one(
-        "SELECT o.OrderID, o.Customer AS CustomerName, o.OrderDate, SUM(o.Amount) AS Total, UPPER(o.Customer) AS Shouted, "
+        "SELECT o.OrderID, o.Customer AS CustomerName, o.OrderDate, SUM(o.Amount) AS Total, dbo.fn_shout(o.Customer) AS Shouted, "
         "CAST(o.Flag AS varchar(5)) AS FlagText, 1 AS One, o.Unknown FROM stg.Orders AS o GROUP BY o.OrderID", read="tsql")
     got = reconcile.infer_select_classes(tree, "DWH", known)
     assert got == {"OrderID": "numeric", "CustomerName": "text", "OrderDate": "date", "Total": "numeric", "FlagText": "text", "One": "numeric"}
     cols, basis = reconcile.model_columns({"cols": ["OrderID", "Shouted"], "col_types": got})
     assert cols == [("OrderID", "numeric"), ("Shouted", "")] and "1 of 2" in basis
     assert "OrderID.sum" in reconcile.old_query("DWH.dw.Orders", cols) and "Shouted.sum" not in reconcile.old_query("DWH.dw.Orders", cols)
+
+
+DDL = """USE [DWH]
+GO
+CREATE TABLE [dw].[FactSales] (
+    [SaleKey] BIGINT IDENTITY(1,1) NOT NULL,
+    [Amount] DECIMAL(18, 2) NULL,
+    [Label] NVARCHAR(50) NULL,
+    [SoldOn] DATETIME2(7) NOT NULL,
+    [Flag] BIT NULL,
+    CONSTRAINT [PK_FactSales] PRIMARY KEY CLUSTERED ([SaleKey])
+)
+GO
+this batch is not sql at all (
+GO
+CREATE TABLE stg.Sales (Id INT, Amt MONEY, Note NTEXT, Sold SMALLDATETIME)
+"""
+
+
+def test_column_classes_are_read_from_create_table_scripts(tmp_path):
+    (tmp_path / "tables.sql").write_text(DDL, encoding="utf-8")
+    (tmp_path / "other.sql").write_text("CREATE TABLE Archive.dbo.Old (Id INT)", encoding="utf-8")
+    tables, unread = reconcile.classes_from_ddl(tmp_path)
+    assert unread == 1  # counted, not guessed at
+    assert tables["DWH.dw.FactSales"] == {"salekey": "numeric", "amount": "numeric", "label": "text", "soldon": "date"}  # bit has no class
+    assert tables["DWH.stg.Sales"] == {"id": "numeric", "amt": "numeric", "note": "text", "sold": "date"}  # USE applies until the file ends
+    assert tables["Archive.dbo.Old"] == {"id": "numeric"}
+    assert reconcile.classes_from_ddl(tmp_path / "other.sql")[0] == {"Archive.dbo.Old": {"id": "numeric"}}
+
+
+def sql_model(tmp_path, sql, ddl=None):
+    from modernizer.assess import assess
+    from modernizer.dbtgen import Generator
+    from modernizer.dtsx import Connection, Package, Task
+    packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Load", "sql", "", sql=sql, connection="DWH")], [])]
+    classes = {}
+    if ddl:
+        (tmp_path / "ddl.sql").write_text(ddl, encoding="utf-8")
+        classes = reconcile.classes_from_ddl(tmp_path / "ddl.sql")[0]
+    gen = Generator(packages, assess(packages), "duckdb", classes).run()
+    return next(m for m in gen.models if m["folder"] == "marts")
+
+
+LOAD = """insert into dw.FactSales (Amount, Label, SoldOn, Qty)
+          select s.Amt * 2, upper(s.Note), max(s.Sold), s.Qty from stg.Sales s group by s.Amt, s.Note, s.Qty"""
+
+
+def test_a_model_built_from_sql_gets_its_column_types_from_the_ddl(tmp_path):
+    untyped = dict(reconcile.model_columns(sql_model(tmp_path, LOAD))[0])
+    assert untyped == {"Amount": "numeric", "Label": "text", "SoldOn": "", "Qty": ""}  # only what the expressions themselves say
+    without_catalog = DDL.replace("USE [DWH]\nGO\n", "")  # the scripts name no catalog: they describe the estate's tables of that name
+    for ddl in (DDL, without_catalog):
+        columns, basis = reconcile.model_columns(sql_model(tmp_path, LOAD, ddl))
+        assert dict(columns) == {"Amount": "numeric", "Label": "text", "SoldOn": "date", "Qty": ""}  # Qty is in neither script
+        assert "type known for 3 of 4 columns" in basis
+
+
+def test_the_target_tables_type_decides_when_the_select_says_otherwise(tmp_path):
+    """The old side of a reconciliation reads the table, so a number loaded into a text column is compared as text."""
+    model = sql_model(tmp_path, "insert into dw.FactSales (Label) select 42 from stg.Sales", DDL)
+    columns, basis = reconcile.model_columns(model)
+    assert dict(columns) == {"Label": "text"} and basis == "from the select list; type known for all 1 columns"
+
+
+def test_types_are_inferred_only_where_the_expression_settles_them():
+    import sqlglot
+    known = {"dwh.stg.sales": {"amt": "numeric", "note": "text", "sold": "date"}}
+    select = sqlglot.parse_one("""select min(s.Sold) as first_sold, coalesce(s.Note, 'n/a') as note, coalesce(s.Amt, 'n/a') as mixed, s.Amt / 2 as half,
+                                  s.Sold + 1 as next_day, getdate() as loaded_at, (s.Amt) as amt, left(s.Note, 3) as prefix, s.Unknown as unknown
+                                  from stg.Sales s""", read="tsql")
+    assert reconcile.infer_select_classes(select, "DWH", known) == {
+        "first_sold": "date", "note": "text", "half": "numeric", "loaded_at": "date", "amt": "numeric", "prefix": "text"}
+    other = sqlglot.parse_one("select o.Amt from Other.stg.Sales o", read="tsql")  # another database: not the table whose types are known
+    assert reconcile.infer_select_classes(other, "DWH", known) == {}

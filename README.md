@@ -81,6 +81,15 @@ sum (numbers), distinct count and total length (text) or first and last day
 (dates). Aggregates are used instead of a hash because hash functions and the
 text form of numbers and dates differ between SQL Server and the target.
 
+Which checks a column gets depends on its type. A data flow states it in the
+destination's column mapping. A model built from an Execute SQL task has no
+such mapping, so its column types are taken, in this order, from the DDL of
+the table it loads (`--ddl <.sql file or folder>` with the CREATE TABLE
+scripts), from the types of that table in another package, and from what the
+select itself settles (a cast, a literal, `sum`, `upper`, `min` of a typed
+column). A column whose type none of these gives is compared on non-null count
+only; nothing is guessed.
+
 ```
 modernizer reconcile-diff old/fct_sales.csv new/fct_sales.csv --tolerance 0.01
 ```
@@ -264,17 +273,17 @@ at pinned commits.
   but only 15 distinct ones. Functions outside the tested list are flagged, not
   guessed. Translations are executed on DuckDB only; for Fabric they are
   checked to be T-SQL (DATEADD, bit, varchar lengths) but not run.
-- **Not everything is caught yet.** In the assessment and the generated models,
-  three-part table names lose their database (the column lineage keeps it);
-  project connection files that cannot be read are ignored without a message.
-  These are tracked as issues.
+- **Not everything is caught yet.** Project connection files that cannot be
+  read are ignored without a message. A schema or table name that contains a
+  dot is not supported (a database name may). These are tracked as issues.
 - **Real-package SQL runs on empty tables only.** The demo builds the synthetic
   estate with data. Models from the real packages are built on DuckDB against
   empty stand-in tables, so validity is checked and results are not. Nothing
   was run on Fabric or any other target.
 - **Reconciliation queries were not run on SQL Server.** The old-side T-SQL is
-  tested by transpiling it to DuckDB. Models built from Execute SQL tasks have
-  no column types, so only non-null counts are compared for them.
+  tested by transpiling it to DuckDB. Columns of models built from Execute SQL
+  tasks are compared on non-null count only where their type is not known;
+  pass the table DDL with `--ddl` to type them.
 - **Package format 6 and 8 only** (SSIS 2012 and later). Older files are
   reported as unreadable and scored as manual work.
 - **Control flow is not reproduced.** Loops, conditional precedence
@@ -299,7 +308,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 203 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 210 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 
@@ -325,5 +334,5 @@ secret for 10+ years, P3 is authentication only.
 
 ## Open work
 
-Tracked as issues, not here: effort calibration (#6), column types for models
-built from Execute SQL tasks (#7), more input formats (#8).
+Tracked as issues, not here: effort calibration (#6), more input formats (#8),
+typed parser facts (#12), what the column lineage does not trace (#17).

@@ -119,17 +119,17 @@ def comp_tables(pkg, comp):
     if comp.kind == "lookup" and str(p.get("ConnectionType", "0")) == "1":
         return []  # reads a cache connection, not a table
     if p.get("SqlCommand") and comp.kind in ("source", "lookup"):
-        return [f"{cat}.{t}" for t in sqlx.source_tables(p["SqlCommand"])]
+        return [sqlx.table_id(cat, t) for t in sqlx.source_tables(p["SqlCommand"])]
     raw = p.get("OpenRowset") or p.get("TableOrViewName")
     if raw and comp.kind in ("source", "lookup"):
-        return [f"{cat}.{sqlx.norm_table(raw)}"]
+        return [sqlx.table_id(cat, sqlx.written_name(raw))]
     return []
 
 
 def dest_table(pkg, comp):
     cat = catalog_of(pkg.connections.get(comp.connection))
     raw = comp.props.get("OpenRowset") or comp.props.get("TableOrViewName") or comp.props.get("BulkInsertTableName")
-    return f"{cat}.{sqlx.norm_table(raw)}" if raw else None
+    return sqlx.table_id(cat, sqlx.written_name(raw)) if raw else None
 
 
 # whole words only: "Write badges" and "ErrorLog extract" are exports, "Rejects" and "Error rows" are not
@@ -197,7 +197,7 @@ def model_name(table, taken):
     int_* model: staging in dbt is reserved for one thin model per source table,
     which the generator writes separately.
     """
-    cat, schema, name = table.split(".", 2)
+    cat, schema, name = sqlx.TableId.parse(table)
     n = sqlx.snake(name)
     n = re.sub(r"^fact_", "fct_", n)
     if n.startswith(("dim_", "fct_")):
@@ -302,17 +302,17 @@ def assess(packages: list[Package], effort=None, procedures=None):
                         proc_calls.append((items[-1], raw))
                     elif kind == "insert_exec":  # size the procedure it calls, like any other call
                         proc_calls.append((items[-1], f"exec {sqlx.insert_exec(raw)[2]}"))
-                    full = [f"{cat}.{s}" for s in srcs]
+                    full = [sqlx.table_id(cat, s) for s in srcs]
                     for s in full:
                         reads[pkg.name].add(s)
                     if kind in ("insert_select", "select_into", "merge") and tgt:
-                        tbl = f"{cat}.{tgt}"
+                        tbl = sqlx.table_id(cat, tgt)
                         w = Writer(pkg.name, t.name, kind, tbl, stmt=ast, sources=full, task_obj=t)
                         w.model, w.folder = model_name(tbl, taken)
                         writers.append(w)
                         edges += [{"src": s, "dst": tbl, "package": pkg.name, "via": t.name} for s in full if s != tbl]
                     elif kind == "update" and tgt:
-                        edges += [{"src": s, "dst": f"{cat}.{tgt}", "package": pkg.name, "via": t.name} for s in full]
+                        edges += [{"src": s, "dst": sqlx.table_id(cat, tgt), "package": pkg.name, "via": t.name} for s in full]
             else:
                 extra = _task_extra(t)
                 if t.kind == "script_task" and t.script_lines:
@@ -404,16 +404,16 @@ def mermaid(edges):
         return re.sub(r"[^A-Za-z0-9]", "_", t)
 
     def label(t):
-        cat, rest = t.split(".", 1)
-        return f"{cat}<br/>{rest}"
+        table = sqlx.TableId.parse(t)
+        return f"{table.catalog}<br/>{table.in_catalog}"
     cats = defaultdict(set)
     for e in edges:
         for t in (e["src"], e["dst"]):
-            cats[t.split(".")[0]].add(t)
+            cats[sqlx.TableId.parse(t).catalog].add(t)
     out = ["flowchart LR"]
     for cat, ts in sorted(cats.items()):
         out.append(f"  subgraph {nid(cat)}[{cat}]")
-        out += [f'    {nid(t)}["{t.split(".", 1)[1]}"]' for t in sorted(ts)]
+        out += [f'    {nid(t)}["{sqlx.TableId.parse(t).in_catalog}"]' for t in sorted(ts)]
         out.append("  end")
     seen = set()
     for e in edges:
@@ -446,7 +446,7 @@ def lineage_svg(edges):
         return depth[n]
     for n in nodes:
         d(n)
-    cats = sorted({n.split(".")[0] for n in nodes})
+    cats = sorted({sqlx.TableId.parse(n).catalog for n in nodes})
     colour = {c: PALETTE[i % len(PALETTE)] for i, c in enumerate(cats)}
     cols = {}
     for n in nodes:
@@ -474,7 +474,7 @@ def lineage_svg(edges):
         out.append(f'<path d="M{x1},{y1} C{m},{y1} {m},{y2} {x2},{y2}" fill="none" stroke="#9aa8b6" stroke-width="1.3"/>')
     for n in nodes:
         x, y = pos[n]
-        cat, rest = n.split(".", 1)
+        cat, rest = sqlx.TableId.parse(n).catalog, sqlx.TableId.parse(n).in_catalog
         out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="#fff" stroke="{colour[cat]}" stroke-width="1.5"/>'
                    f'<rect x="{x}" y="{y}" width="5" height="{h}" rx="2" fill="{colour[cat]}"/>'
                    f'<text x="{x + 14}" y="{y + 17}" font-size="12.5" font-weight="600" fill="#14202b">{escape(rest)}</text>'
