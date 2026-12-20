@@ -161,8 +161,8 @@ whose data flows refer to columns that do not exist (8).
 Not traced, and reported as one unresolved row each rather than left out:
 UPDATE ... FROM and SELECT ... INTO statements, and components other than
 destinations that end a data flow. Not reported at all: destinations of kinds
-the parser does not recognise as destinations (SQL Server Destination, ODBC).
-See the open issues.
+the parser does not recognise as destinations (SQL Server Destination, ODBC):
+issue 17.
 
 The synthetic sample packages record no column mappings, so their data flows
 are reported as unresolved; their INSERT ... SELECT and MERGE statements are
