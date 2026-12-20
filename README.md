@@ -153,16 +153,19 @@ On the 105 distinct real packages there are 1,047 rows:
 | Candidates listed, needs verification | 12 | 1.1 % |
 | Unresolved | 20 | 1.9 % |
 
-The 20 unresolved rows are: a script component that produces rows without
-reading any column (6), script components and OLE DB commands that end a data
-flow, whose target the tool does not read (6), and two incomplete packages
+The 20 unresolved rows are: columns that come from a script component which
+produces rows without reading any column (9), a script component that ends a
+data flow, whose target the tool does not read (3), and two incomplete packages
 whose data flows refer to columns that do not exist (8).
 
-Not traced, and reported as one unresolved row each rather than left out:
-UPDATE ... FROM and SELECT ... INTO statements, and components other than
-destinations that end a data flow. Not reported at all: destinations of kinds
-the parser does not recognise as destinations (SQL Server Destination, ODBC):
-issue 17.
+Traced besides destinations: INSERT ... SELECT, SELECT ... INTO, MERGE and
+UPDATE statements in Execute SQL tasks, INSERT ... EXEC (it ends at the
+procedure's result, by position), and OLE DB commands that run an UPDATE or
+INSERT per row (each `?` is the input column mapped to that parameter).
+
+Reported as one unresolved row rather than left out: script components and
+procedure-calling OLE DB commands that end a data flow. What is still not
+traced is listed in issue 17.
 
 The synthetic sample packages record no column mappings, so their data flows
 are reported as unresolved; their INSERT ... SELECT and MERGE statements are
@@ -261,10 +264,10 @@ at pinned commits.
   but only 15 distinct ones. Functions outside the tested list are flagged, not
   guessed. Translations are executed on DuckDB only; for Fabric they are
   checked to be T-SQL (DATEADD, bit, varchar lengths) but not run.
-- **Not everything is caught yet.** `SELECT ... INTO` is scored as a query and
-  produces no model; three-part table names lose their database; project
-  connection files that cannot be read are ignored without a message. These are
-  tracked as issues.
+- **Not everything is caught yet.** In the assessment and the generated models,
+  three-part table names lose their database (the column lineage keeps it);
+  project connection files that cannot be read are ignored without a message.
+  These are tracked as issues.
 - **Real-package SQL runs on empty tables only.** The demo builds the synthetic
   estate with data. Models from the real packages are built on DuckDB against
   empty stand-in tables, so validity is checked and results are not. Nothing
@@ -296,7 +299,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 196 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 203 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 

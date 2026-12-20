@@ -172,3 +172,30 @@ def test_cycle_wave_holds_only_the_packages_in_the_cycle(tmp_path):
         (tmp_path / f"{i}.dtsx").write_text(xml, encoding="utf-8")
     r = assess(parse_folder(tmp_path))
     assert r["waves"] == [["D"], ["A", "B"], ["C"]] and r["cycles"] == [["A", "B"]]
+
+
+def sql_package(sql):
+    from modernizer.dtsx import Connection, Package, Task
+    return Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Load", "sql", "", sql=sql, connection="DWH")], [])
+
+
+def test_select_into_becomes_a_model_like_insert_select(tmp_path):
+    packages = [sql_package("select s.a, s.b * 2 as double_b into dw.FactNew from stg.S s")]
+    result = assess(packages)
+    assert [(i["kind"], i["mode"]) for i in result["items"]] == [("sql_select_into", "review")]
+    assert [(e["src"], e["dst"]) for e in result["edges"]] == [("DWH.stg.S", "DWH.dw.FactNew")]
+    Generator(packages, result, "duckdb").run().write(tmp_path)
+    model = (tmp_path / "models" / "marts" / "fct_new.sql").read_text(encoding="utf-8")
+    assert "full-rebuild table" in model and "double_b" in model and " into " not in model.lower().split("todo")[-1].split("\n", 1)[1]
+
+
+def test_insert_exec_is_scored_as_manual_work_and_an_aliased_update_names_the_real_table():
+    result = assess([sql_package("insert into dw.FactOld (a) exec dbo.usp_load 1")])
+    assert [(i["kind"], i["mode"]) for i in result["items"]] == [("sql_insert_exec", "manual")] and result["writers"] == []
+    result = assess([sql_package("update t set t.a = s.x from dw.T t join stg.S s on t.id = s.id")])
+    assert [(e["src"], e["dst"]) for e in result["edges"]] == [("DWH.stg.S", "DWH.dw.T")]  # not DWH.dbo.t
+
+
+def test_a_select_into_a_temporary_table_is_not_a_model():
+    result = assess([sql_package("select a into #work from stg.S")])
+    assert [i["kind"] for i in result["items"]] == ["sql_select"] and result["writers"] == []

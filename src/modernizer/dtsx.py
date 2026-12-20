@@ -20,6 +20,7 @@ COMPONENT_KINDS = {
     "Microsoft.FlatFileSource": "file_source",
     "Microsoft.ExcelSource": "file_source",
     "Microsoft.OLEDBDestination": "destination",
+    "Microsoft.SQLServerDestination": "destination",  # bulk insert into a local SQL Server; the table is in BulkInsertTableName
     "Microsoft.FlatFileDestination": "file_destination",
     "Microsoft.ExcelDestination": "file_destination",
     "Microsoft.Lookup": "lookup",

@@ -446,19 +446,115 @@ def _untraced(pkg, task, table, note):
     return [_row(pkg.name, task.name, table, "*", Trace(notes=[note]))]
 
 
+def _select_rows(pkg, task, cat, table, select, names, what):
+    """Rows for a query whose result columns are written, by position, to the named target columns."""
+    first = select if isinstance(select, exp.Select) else select.find(exp.Select)
+    if first is None or not names or len(first.expressions) != len(names) or any(e.is_star for e in first.expressions):
+        return _untraced(pkg, task, table, f"{what}: the select list does not line up with the target columns")
+    plain = [isinstance(e.unalias(), exp.Column) for e in first.expressions]
+    # Give every position a name of its own that is no column's name, so that it can be traced
+    # without its alias being mistaken for a column.
+    positions = [f"position_{i + 1}_of_the_select_list" for i in range(len(names))]
+    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions)])
+    return [_row(pkg.name, task.name, table, name, tree_column_trace(select, positions[i], cat, what), plain=plain[i])
+            for i, name in enumerate(names)]
+
+
 def _insert_select_rows(pkg, task, cat, table, ast):
     select = _with_ctes(ast.expression, ast)
     names = [c.name for c in ast.this.expressions] if isinstance(ast.this, exp.Schema) else (sqlx.select_columns(select) or [])
-    first = select if isinstance(select, exp.Select) else select.find(exp.Select)
-    if first is None or not names or len(first.expressions) != len(names) or any(e.is_star for e in first.expressions):
-        return _untraced(pkg, task, table, "select list does not line up with the insert column list")
-    plain = [isinstance(e.unalias(), exp.Column) for e in first.expressions]
-    # Values are inserted by position. Give every position a name of its own that is no column's name,
-    # so that it can be traced without its alias being mistaken for a column.
-    positions = [f"position_{i + 1}_of_the_select_list" for i in range(len(names))]
-    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions)])
-    return [_row(pkg.name, task.name, table, name, tree_column_trace(select, positions[i], cat, "INSERT ... SELECT"), plain=plain[i])
-            for i, name in enumerate(names)]
+    return _select_rows(pkg, task, cat, table, select, names, "INSERT ... SELECT")
+
+
+def _select_into_rows(pkg, task, cat, table, ast):
+    select = ast.copy()
+    select.set("into", None)
+    return _select_rows(pkg, task, cat, table, select, sqlx.select_columns(select) or [], "SELECT ... INTO")
+
+
+def _insert_exec_rows(pkg, task, cat, raw):
+    """INSERT ... EXEC: the columns are filled, by position, from the result of a stored procedure."""
+    from .procs import normalise
+    target, columns, procedure = sqlx.insert_exec(raw)
+    name = normalise(procedure)
+    if not columns:
+        return _untraced(pkg, task, f"{cat}.{target}", f"INSERT ... EXEC without a column list: loaded from the result of procedure {name}")
+    return [_row(pkg.name, task.name, f"{cat}.{target}", column, Trace(sources={f"procedure {name}.result column {i + 1}"}))
+            for i, column in enumerate(columns)]
+
+
+class _Sides:
+    """The target and the sources of an UPDATE or MERGE: says where a column named in the statement comes from."""
+
+    def __init__(self, statement, table, target_names, sources, cat, what):
+        self.statement, self.table, self.cat, self.what = statement, table, cat, what
+        self.target_names = {n.lower() for n in target_names if n}
+        self.sources = sources  # alias in lower case -> table or subquery the statement reads
+        self.cte_names = {c.alias.lower() for c in statement.find_all(exp.CTE)}
+
+    def of_source(self, node, name):
+        if isinstance(node, exp.Subquery):
+            return tree_column_trace(_with_ctes(node.this, self.statement), name, self.cat, f"{self.what} source")
+        if isinstance(node, exp.Table) and node.name and node.name.lower() in self.cte_names:
+            query = exp.select(exp.column(name)).from_(exp.to_table(node.name))
+            return tree_column_trace(_with_ctes(query, self.statement), name, self.cat, f"{self.what} source")
+        if isinstance(node, exp.Table) and node.name and sqlx._is_temp(node):
+            return Trace(notes=[f"{self.what} reads temporary table {node.name}, which is filled elsewhere"])
+        if isinstance(node, exp.Table) and node.name:
+            return Trace(sources={f"{_table_name(self.cat, node)}.{name}"})
+        return Trace(notes=[f"{self.what} source is neither a table nor a query"])
+
+    def column(self, col):
+        qualifier = (col.table or "").lower()
+        in_target, in_sources = qualifier in self.target_names, qualifier in self.sources
+        if in_sources and not in_target:
+            return self.of_source(self.sources[qualifier], col.name)
+        if in_target and not in_sources:
+            return Trace(sources={f"{self.table}.{col.name}"})  # the value the target row had before
+        if qualifier and not in_target:
+            return Trace(notes=[f"{self.what} refers to {col.sql('tsql')}, which is neither its target nor one of its sources"])
+        if not self.sources:  # nothing but the target to read from
+            return Trace(sources={f"{self.table}.{col.name}"})
+        # a column of the target or of a source, and the statement does not say which
+        candidates = Trace()
+        for alias in sorted(self.sources):
+            candidates.add(self.of_source(self.sources[alias], col.name))
+        candidates = candidates.demoted(f"{self.what} does not say whether column {col.name} is the target's or a source's; {VERIFY}")
+        candidates.possible.add(f"{self.table}.{col.name}")
+        return candidates
+
+    def assigned(self, expression):
+        """What a value in a SET list or a VALUES row is made from. A scalar subquery is traced as a query of its own."""
+        out = Trace()
+        subqueries = [q for q in expression.find_all(exp.Select) if q.find_ancestor(exp.Select) is None]
+        for query in subqueries:
+            if len(query.expressions) != 1:
+                out.notes.append(f"{self.what} sets the column from a subquery with several columns")
+                continue
+            scalar = _with_ctes(query, self.statement)
+            scalar.set("expressions", [exp.alias_(scalar.expressions[0].unalias(), "value_of_the_subquery")])
+            out.add(tree_column_trace(scalar, "value_of_the_subquery", self.cat, f"{self.what} subquery"))
+        columns = [c for c in expression.find_all(exp.Column) if c.find_ancestor(exp.Select) is None]
+        if not columns and not subqueries:
+            out.values.append(_sql_value(expression))
+        for col in columns:
+            out.add(self.column(col))
+        return out
+
+
+def _assignment_rows(pkg, task, table, sides, assignments):
+    """One row per target column of a list of (column name, expression); a column set twice is one row."""
+    assigned, spelled = {}, {}
+    for name, expression in assignments:
+        spelled.setdefault(name.lower(), name)
+        assigned.setdefault(name.lower(), []).append(expression)
+    rows = []
+    for key in sorted(assigned):
+        trace = Trace()
+        for expression in assigned[key]:
+            trace.add(sides.assigned(expression))
+        rows.append(_row(pkg.name, task.name, table, spelled[key], trace, plain=all(isinstance(e, exp.Column) for e in assigned[key])))
+    return rows
 
 
 def _merge_rows(pkg, task, cat, table, ast):
@@ -466,77 +562,96 @@ def _merge_rows(pkg, task, cat, table, ast):
     using, whens = ast.args.get("using"), ast.args.get("whens")
     if using is None or whens is None:
         return _untraced(pkg, task, table, "MERGE statement without a USING source or WHEN branches")
-    source_alias, target_alias = (using.alias_or_name or "").lower(), (ast.this.alias_or_name or "").lower()
-    cte_names = {c.alias.lower() for c in ast.find_all(exp.CTE)}
-
-    def from_source(name):
-        if isinstance(using, exp.Subquery):
-            return tree_column_trace(_with_ctes(using.this, ast), name, cat, "MERGE source")
-        if isinstance(using, exp.Table) and using.name and using.name.lower() in cte_names:
-            return tree_column_trace(_with_ctes(exp.select(exp.column(name)).from_(exp.to_table(using.name)), ast), name, cat, "MERGE source")
-        if isinstance(using, exp.Table) and using.name:
-            return Trace(sources={f"{_table_name(cat, using)}.{name}"})
-        return Trace(notes=["MERGE source is neither a table nor a query"])
-
-    def from_expression(expression):
-        out = Trace()
-        if expression.find(exp.Select) is not None:
-            out.notes.append(f"MERGE sets the column from a subquery, which is not traced: {_one_line(expression.sql('tsql'))[:80]}")
-            return out
-        columns = list(expression.find_all(exp.Column))
-        if not columns:
-            out.values.append(_sql_value(expression))
-        for col in columns:
-            qualifier = (col.table or "").lower()
-            if qualifier and qualifier == source_alias != target_alias:
-                out.add(from_source(col.name))
-            elif qualifier and qualifier == target_alias != source_alias:
-                out.sources.add(f"{table}.{col.name}")  # the value the target row had before
-            elif qualifier in ("", source_alias):  # it is a column of the target or of the source, and the statement does not say which
-                candidates = from_source(col.name).demoted(f"MERGE does not say whether column {col.name} is the target's or the source's; {VERIFY}")
-                candidates.possible.add(f"{table}.{col.name}")
-                out.add(candidates)
-            else:
-                out.notes.append(f"MERGE refers to {col.sql('tsql')}, which is neither its target nor its source")
-        return out
-
-    assigned, spelled, rows = {}, {}, []  # target column in lower case -> [expression]; -> its first spelling
-
-    def assign(name, expression):
-        spelled.setdefault(name.lower(), name)
-        assigned.setdefault(name.lower(), []).append(expression)
-
+    sides = _Sides(ast, table, [ast.this.alias_or_name], {(using.alias_or_name or "").lower(): using}, cat, "MERGE")
+    assignments, rows = [], []
     for when in whens.expressions:
         then = when.args.get("then")
         if isinstance(then, exp.Update):
-            for eq in then.expressions:
-                if isinstance(eq, exp.EQ):
-                    assign(eq.this.name, eq.expression)
+            assignments += [(eq.this.name, eq.expression) for eq in then.expressions if isinstance(eq, exp.EQ)]
         elif isinstance(then, exp.Insert):
             cols = then.this.expressions if then.this is not None else []
             values = then.expression.expressions if then.expression is not None else []
             if cols and len(cols) == len(values):
-                for c, v in zip(cols, values):
-                    assign(c.name, v)
+                assignments += [(c.name, v) for c, v in zip(cols, values)]
             else:  # nothing is skipped: say that the inserted columns cannot be named
                 rows += _untraced(pkg, task, table, "MERGE inserts a row without a column list that lines up with its values")
-    if not assigned and not rows:
+    if not assignments and not rows:
         return _untraced(pkg, task, table, "MERGE statement sets no columns")
-    for key in sorted(assigned):
+    return rows + _assignment_rows(pkg, task, table, sides, assignments)
+
+
+def _update_rows(pkg, task, cat, table, ast):
+    """Each column in the SET list of an UPDATE, from the tables in its FROM clause or from the target itself."""
+    target = sqlx._update_target(ast)
+    from_ = ast.args.get("from_")
+    read = ([from_.this] + [j.this for j in from_.this.args.get("joins") or []]) if from_ is not None else []
+    sources = {node.alias_or_name.lower(): node for node in read if node is not target and node.alias_or_name}
+    sides = _Sides(ast, table, [target.alias_or_name, target.name, ast.this.name], sources, cat, "UPDATE")
+    assignments = [(eq.this.name, eq.expression) for eq in ast.expressions if isinstance(eq, exp.EQ)]
+    if not assignments:
+        return _untraced(pkg, task, table, "UPDATE statement sets no columns that could be read")
+    return _assignment_rows(pkg, task, table, sides, assignments)
+
+
+PARAMETER_MARK = re.compile(r"'(?:[^']|'')*'|\?")
+
+
+def _command_rows(tracer, comp):
+    """Rows for an OLE DB command that runs UPDATE ... SET col = ? or INSERT ... VALUES (?) once per row.
+
+    The n-th question mark is the input column the component maps to Param_n. Returns None when
+    the command is something else (a procedure call, several statements).
+    """
+    marks = iter(range(10_000))
+    command = PARAMETER_MARK.sub(lambda m: f"@parameter_{next(marks)}" if m.group() == "?" else m.group(), comp.props.get("SqlCommand") or "")
+    try:
+        statements = [s for s in sqlglot.parse(command, read="tsql") if s is not None]
+    except Exception:
+        return None
+    if len(statements) != 1:
+        return None
+    ast, pkg, task = statements[0], tracer.pkg, tracer.task
+    cat = catalog_of(pkg.connections.get(comp.connection))
+    mapped = {props["externalColumn"].lower(): lid for _r, _n, lid, props in comp.in_lineage if props.get("externalColumn")}
+    if isinstance(ast, exp.Update):
+        target = sqlx._update_target(ast)
+        assignments = [(eq.this.name, eq.expression) for eq in ast.expressions if isinstance(eq, exp.EQ)]
+    elif isinstance(ast, exp.Insert) and isinstance(ast.this, exp.Schema) and isinstance(ast.expression, exp.Values) and len(ast.expression.expressions) == 1:
+        target = ast.this.this
+        values = ast.expression.expressions[0].expressions
+        if len(values) != len(ast.this.expressions):
+            return None
+        assignments = [(c.name, v) for c, v in zip(ast.this.expressions, values)]
+    else:
+        return None
+    if not isinstance(target, exp.Table) or not target.name or not assignments:
+        return None
+    table = _table_name(cat, target)
+    sides = _Sides(ast, table, [target.alias_or_name, target.name], {}, cat, f"OLE DB command '{comp.name}'")
+    rows = []
+    for name, expression in assignments:
         trace = Trace()
-        for expression in assigned[key]:
-            trace.add(from_expression(expression))
-        rows.append(_row(pkg.name, task.name, table, spelled[key], trace, plain=all(isinstance(e, exp.Column) for e in assigned[key])))
+        parameters = list(expression.find_all(exp.Parameter))
+        for parameter in parameters:
+            lid = mapped.get(parameter.name.replace("parameter_", "param_"))
+            trace.add(tracer.trace(lid, comp.ref) if lid else Trace(notes=[f"OLE DB command '{comp.name}' maps no input column to parameter {parameter.name.split('_')[-1]}"]))
+        if not parameters or expression.find(exp.Column) is not None:
+            trace.add(sides.assigned(expression))
+        plain = isinstance(expression, exp.Parameter)
+        rows.append(_row(pkg.name, task.name, table, name, trace, plain=plain, component=comp.name))
     return rows
 
 
-UNTRACED_STATEMENTS = {"update": "UPDATE statements are not traced", "select": "SELECT ... INTO is not traced"}
+STATEMENT_TRACERS = {"insert_select": _insert_select_rows, "select_into": _select_into_rows, "merge": _merge_rows, "update": _update_rows}
 
 
 def column_lineage(packages):
-    """One row per destination column of every data flow, and per target column of INSERT ... SELECT and MERGE statements.
+    """One row per column that the packages write.
 
-    Anything else that writes columns gets a single row with target column "*" and the reason it is not traced.
+    Data flows: the mapped columns of every destination, and the columns an OLE DB command updates or
+    inserts. Execute SQL tasks: the target columns of INSERT ... SELECT, SELECT ... INTO, MERGE, UPDATE and
+    INSERT ... EXEC. A component that ends a data flow without being traced gets a single row with target
+    column "*" and the reason.
     """
     rows = []
     for pkg in packages:
@@ -545,21 +660,22 @@ def column_lineage(packages):
                 tracer = FlowTracer(pkg, task)
                 feeds_something = {source for source, _output, _target in task.dataflow.edges}
                 for comp in task.dataflow.components.values():
+                    written = _command_rows(tracer, comp) if comp.kind == "oledb_command" else None
                     if comp.kind in ("destination", "file_destination"):
                         rows += tracer.destination_columns(comp)
+                    elif written is not None:
+                        rows += written
                     elif comp.kind in OPAQUE and comp.in_lineage and comp.ref not in feeds_something:
                         note = (f"'{comp.name}' ({OPAQUE[comp.kind]}) ends the data flow with {len(comp.in_lineage)} column(s); "
                                 "this tool does not read where it writes them")
                         rows.append(_row(pkg.name, task.name, "", "*", Trace(notes=[note]), component=comp.name))
             elif task.kind == "sql" and task.sql:
                 cat = catalog_of(pkg.connections.get(task.connection))
-                for kind, target, _srcs, ast, _raw in sqlx.classify(task.sql):
-                    if kind in ("insert_select", "merge") and target and ast is not None:
-                        trace_statement = _insert_select_rows if kind == "insert_select" else _merge_rows
-                        rows += trace_statement(pkg, task, cat, f"{cat}.{target}", ast)
-                    elif kind == "update" and target or kind == "select" and ast is not None and ast.args.get("into") is not None:
-                        table = f"{cat}.{target}" if target else f"{cat}.{sqlx.norm_table(ast.args['into'].this.sql('tsql'))}"
-                        rows += _untraced(pkg, task, table, UNTRACED_STATEMENTS[kind])
+                for kind, target, _srcs, ast, raw in sqlx.classify(task.sql):
+                    if kind in STATEMENT_TRACERS and target and ast is not None:
+                        rows += STATEMENT_TRACERS[kind](pkg, task, cat, f"{cat}.{target}", ast)
+                    elif kind == "insert_exec":
+                        rows += _insert_exec_rows(pkg, task, cat, raw)
     return rows
 
 

@@ -490,6 +490,10 @@ class Generator:
             key = list(dict.fromkeys(key))
             m["config"] = {"materialized": "incremental", "unique_key": key or None}
             notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
+        elif w.kind == "select_into":
+            sel = s.copy()
+            sel.set("into", None)
+            notes.append("SELECT ... INTO became a full-rebuild table: the original statement created the table each time it ran")
         else:
             sel = s.expression.copy()
             tcols = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else []

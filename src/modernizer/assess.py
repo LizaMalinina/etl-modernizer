@@ -52,6 +52,8 @@ WEIGHTS = {
     "sql_update": (3, "manual", "in-place update: fold the rule into the model that builds the table"),
     "sql_exec_proc": (6, "manual", "stored procedure: its body is not in the package and must be assessed separately"),
     "sql_select": (1, "review", "result probably feeds a variable; check usage"),
+    "sql_select_into": (3, "review", "becomes a model; SELECT ... INTO creates the table on every run, so the model is a full rebuild"),
+    "sql_insert_exec": (6, "manual", "loads a table from the result of a stored procedure: the procedure must be assessed and ported"),
     "sql_other": (2, "manual", "statement type not recognised"),
     "sql_unparsed": (3, "manual", "SQL could not be parsed"),
     "script_task": (8, "manual", "custom C#/VB code: port to Python or an orchestrator task"),
@@ -91,7 +93,7 @@ class Writer:
     """Something in the estate that produces a table, i.e. a future dbt model."""
     package: str
     task: str
-    kind: str  # dataflow | insert_select | merge
+    kind: str  # dataflow | insert_select | select_into | merge
     table: str  # catalog.schema.table
     model: str = ""
     folder: str = ""
@@ -126,7 +128,7 @@ def comp_tables(pkg, comp):
 
 def dest_table(pkg, comp):
     cat = catalog_of(pkg.connections.get(comp.connection))
-    raw = comp.props.get("OpenRowset") or comp.props.get("TableOrViewName")
+    raw = comp.props.get("OpenRowset") or comp.props.get("TableOrViewName") or comp.props.get("BulkInsertTableName")
     return f"{cat}.{sqlx.norm_table(raw)}" if raw else None
 
 
@@ -298,10 +300,12 @@ def assess(packages: list[Package], effort=None, procedures=None):
                     items.append(_item(pkg.name, t.name, first, f"sql_{kind}", notes))
                     if kind == "exec_proc":
                         proc_calls.append((items[-1], raw))
+                    elif kind == "insert_exec":  # size the procedure it calls, like any other call
+                        proc_calls.append((items[-1], f"exec {sqlx.insert_exec(raw)[2]}"))
                     full = [f"{cat}.{s}" for s in srcs]
                     for s in full:
                         reads[pkg.name].add(s)
-                    if kind in ("insert_select", "merge") and tgt:
+                    if kind in ("insert_select", "select_into", "merge") and tgt:
                         tbl = f"{cat}.{tgt}"
                         w = Writer(pkg.name, t.name, kind, tbl, stmt=ast, sources=full, task_obj=t)
                         w.model, w.folder = model_name(tbl, taken)

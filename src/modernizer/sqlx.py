@@ -61,12 +61,37 @@ def _tname(t: exp.Table):
     return f"{t.db or 'dbo'}.{t.name}"
 
 
+INSERT_EXEC = re.compile(r"^\s*insert\s+(?:into\s+)?(?P<table>[^\s(]+)\s*(?:\((?P<columns>[^)]*)\))?\s*exec(?:ute)?\s+(?P<procedure>[^\s(;]+)", re.I)
+
+
+def insert_exec(sql):
+    """(target table, [column names], procedure) of an INSERT ... EXEC statement, or None."""
+    m = INSERT_EXEC.match(sql or "")
+    if not m:
+        return None
+    columns = [c.strip().strip('[]"` ') for c in (m.group("columns") or "").split(",") if c.strip()]
+    return norm_table(m.group("table")), columns, m.group("procedure")
+
+
+def _update_target(statement):
+    """The table an UPDATE changes. `update t set ... from dw.T as t` names the alias, not the table."""
+    target = statement.this
+    if isinstance(target, exp.Table) and not target.db:
+        for table in statement.find_all(exp.Table):
+            if table is not target and table.alias and table.alias.lower() == target.name.lower():
+                return table
+    return target
+
+
 def classify(sql):
     """Return [(kind, target_table|None, [source tables], ast|None, raw)] per statement."""
     out = []
     try:
         stmts = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
     except Exception:
+        loaded = insert_exec(sql)  # the parser does not read INSERT ... EXEC
+        if loaded and ";" not in sql.strip().rstrip(";"):
+            return [("insert_exec", loaded[0], [], None, sql)]
         return [("unparsed", None, [], None, sql)]
     for s in stmts:
         cte_names = {c.alias for c in s.find_all(exp.CTE)}
@@ -84,9 +109,14 @@ def classify(sql):
             src = [_tname(t) for t in s.args["using"].find_all(exp.Table)]
             out.append(("merge", tgt, sorted(set(src)), s, s.sql("tsql")))
         elif isinstance(s, exp.Update):
-            out.append(("update", _tname(s.find(exp.Table)), sorted(set(tables[1:])), s, s.sql("tsql")))
+            tgt = _tname(_update_target(s))
+            alias = s.this.name if isinstance(s.this, exp.Table) and not s.this.db else ""
+            out.append(("update", tgt, sorted(set(tables) - {tgt, f"dbo.{alias}"}), s, s.sql("tsql")))
         elif isinstance(s, (exp.Execute, exp.Command)):
             out.append(("exec_proc", None, [], s, s.sql("tsql")))
+        elif isinstance(s, exp.Select) and s.args.get("into") is not None and not _is_temp(s.args["into"].this):
+            tgt = _tname(s.args["into"].this)  # SELECT ... INTO creates and fills a table, like INSERT ... SELECT
+            out.append(("select_into", tgt, sorted(set(tables) - {tgt}), s, s.sql("tsql")))
         elif isinstance(s, (exp.Select, exp.Union)):
             out.append(("select", None, sorted(set(tables)), s, s.sql("tsql")))
         else:
