@@ -216,15 +216,40 @@ def test_merge_does_not_guess_which_side_an_unqualified_column_is_on():
     rows = sql_rows("""MERGE dw.T AS t USING stg.S AS s ON t.k = s.k
                        WHEN MATCHED THEN UPDATE SET a = x, b = (SELECT MAX(q.z) FROM stg.Q q WHERE q.k = s.k);""")
     assert facts(rows["a"]) == ("uncertain", [], ["DWH.dw.T.x", "DWH.stg.S.x"], "") and "verify manually" in rows["a"]["note"]
-    assert facts(rows["b"]) == ("unresolved", [], [], "") and "subquery" in rows["b"]["note"]
+    assert facts(rows["b"]) == ("derived", ["DWH.stg.Q.z"], [], "")  # the subquery is traced on its own; its filter is not lineage
     rows = sql_rows("""WITH src AS (SELECT k, 1 AS flag, v FROM stg.S) MERGE dw.T AS t USING src ON t.k = src.k
                        WHEN MATCHED THEN UPDATE SET t.flag = src.flag, t.v = src.v;""")
     assert facts(rows["flag"]) == ("constant", [], [], "1") and facts(rows["v"]) == ("copied", ["DWH.stg.S.v"], [], "")
 
 
-def test_statements_that_are_not_traced_are_counted_and_say_so():
-    rows = sql_rows("update t set t.a = s.x from dw.T t join stg.S s on t.id = s.id; select a into dw.N from stg.S;")
-    assert len(collineage.column_lineage([])) == 0 and rows["*"]["kind"] == "unresolved" and "not traced" in rows["*"]["note"]
+def test_update_statements_are_traced_like_the_update_branch_of_a_merge():
+    rows = sql_rows("""update t set t.a = s.x + d.y, b = b + 1, c = 'done', e = s.w, f = v
+                       from dw.T t join stg.S s on t.id = s.id left join (select id, y from stg.D) d on d.id = t.id""")
+    assert {r["target_table"] for r in rows.values()} == {"DWH.dw.T"}  # the alias t is resolved to the table
+    assert facts(rows["a"]) == ("derived", ["DWH.stg.D.y", "DWH.stg.S.x"], [], "")
+    assert facts(rows["c"]) == ("constant", [], [], "'done'") and facts(rows["e"]) == ("renamed", ["DWH.stg.S.w"], [], "")
+    # b and v are not qualified: the target and every source are candidates
+    assert rows["b"]["kind"] == "uncertain" and "DWH.dw.T.b" in rows["b"]["possible_sources"] and "DWH.stg.S.b" in rows["b"]["possible_sources"]
+    assert rows["f"]["kind"] == "uncertain" and rows["f"]["sources"] == []
+    rows = sql_rows("update dw.T set a = a + 1, b = upper(code) where id > 0")  # only the target to read from: certain
+    assert facts(rows["a"]) == ("derived", ["DWH.dw.T.a"], [], "") and facts(rows["b"]) == ("derived", ["DWH.dw.T.code"], [], "")
+
+
+def test_select_into_is_traced_like_insert_select():
+    rows = sql_rows("select s.a, s.b * 2 as double_b, 'x' as tag into dw.N from stg.S s")
+    assert {r["target_table"] for r in rows.values()} == {"DWH.dw.N"}
+    assert facts(rows["a"]) == ("copied", ["DWH.stg.S.a"], [], "") and facts(rows["double_b"]) == ("derived", ["DWH.stg.S.b"], [], "")
+    assert facts(rows["tag"]) == ("constant", [], [], "'x'")
+    assert sql_rows("select * into dw.N from stg.S")["*"]["kind"] == "unresolved"  # the column list is not in the statement
+    assert sql_rows("select a into #work from stg.S") == {}  # a temporary table is working storage, not a target
+
+
+def test_insert_exec_ends_at_the_procedure_result():
+    rows = sql_rows("insert into dw.T (a, b) exec dbo.usp_get 1")
+    assert facts(rows["a"]) == ("procedure", ["procedure dbo.usp_get.result column 1"], [], "")
+    assert rows["b"]["sources"] == ["procedure dbo.usp_get.result column 2"]
+    whole = sql_rows("insert dw.T execute dbo.usp_get")["*"]
+    assert whole["kind"] == "unresolved" and "procedure dbo.usp_get" in whole["note"]
 
 
 # ---- small data flows built by hand
@@ -342,6 +367,33 @@ def test_a_candidate_that_is_also_certain_is_reported_once_as_certain():
     both = comp("Der", "derived", outs=[("N", {"Expression": "#{S.a} + #{Scr.Out1}"})], ins=[("S.a", "a", {}), ("Scr.Out1", "Out1", {})])
     row = flow_rows(source("a"), script, both, destination(("Der.N", "n")))["n"]
     assert facts(row) == ("derived", ["DWH.stg.S.a"], [], "")
+
+
+def command(sql, *columns):
+    """An OLE DB command; columns are (lineage id, parameter number)."""
+    return comp("Cmd", "oledb_command", props={"SqlCommand": sql}, ins=[(lid, lid.split(".")[-1], {"externalColumn": f"Param_{n}"}) for lid, n in columns])
+
+
+def test_an_ole_db_command_writes_the_columns_its_parameters_are_mapped_to():
+    update = command("UPDATE [dw].[Dim] SET [Descr] = ?, [Tag] = 'x?', [Runs] = [Runs] + 1, [Total] = ? * 2 WHERE [Id] = ?", ("S.d", 0), ("S.q", 1), ("S.id", 2))
+    rows = flow_rows(source("d", "q", "id"), update)
+    assert {r["target_table"] for r in rows.values()} == {"DWH.dw.Dim"} and {r["component"] for r in rows.values()} == {"Cmd"}
+    assert facts(rows["Descr"]) == ("renamed", ["DWH.stg.S.d"], [], "")
+    assert facts(rows["Tag"]) == ("constant", [], [], "'x?'")  # a question mark inside a string is not a parameter
+    assert facts(rows["Runs"]) == ("derived", ["DWH.dw.Dim.Runs"], [], "") and facts(rows["Total"]) == ("derived", ["DWH.stg.S.q"], [], "")
+    assert "Id" not in rows  # the key only selects the row
+    insert = command("INSERT INTO dw.Log (a, b) VALUES (?, ?)", ("S.d", 0))
+    rows = flow_rows(source("d"), insert)
+    assert facts(rows["a"]) == ("renamed", ["DWH.stg.S.d"], [], "") and rows["b"]["kind"] == "unresolved" and "parameter 1" in rows["b"]["note"]
+    procedure = command("EXEC dbo.usp_save ?, ?", ("S.d", 0))
+    assert flow_rows(source("d"), procedure)["*"]["kind"] == "unresolved"  # a procedure call: counted, not traced
+
+
+def test_a_sql_server_destination_is_a_destination():
+    from modernizer.dtsx import component_kind
+    assert component_kind("Microsoft.SQLServerDestination") == "destination"
+    bulk = comp("D", "destination", props={"BulkInsertTableName": "[dw].[Bulk]"}, ins=[("S.a", "a", {"externalColumn": "a"})])
+    assert flow_rows(source("a"), bulk)["a"]["target_table"] == "DWH.dw.Bulk"
 
 
 def test_a_script_component_that_ends_the_flow_is_counted():
