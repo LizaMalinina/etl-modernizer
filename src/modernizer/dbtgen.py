@@ -11,13 +11,20 @@ import yaml
 from sqlglot import exp
 
 from . import sqlx
-from .assess import catalog_of, comp_tables, WEIGHTS
+from .assess import catalog_of, comp_tables, component_key, WEIGHTS
 
 AGG = {"1": "count({c})", "2": "count(*)", "3": "count(distinct {c})", "4": "sum({c})", "5": "avg({c})", "6": "min({c})", "7": "max({c})"}
 DTYPES = {"i1": "smallint", "i2": "smallint", "i4": "int", "i8": "bigint", "r4": "float", "r8": "float", "numeric": "numeric(18,4)",
           "cy": "numeric(19,4)", "bool": "boolean", "dbDate": "date", "dbTimeStamp": "timestamp", "date": "timestamp"}
 RANK = {"auto": 0, "dropped": 0, "ingest": 1, "orchestration": 1, "review": 1, "manual": 2}
 STATUS = {0: "AUTO", 1: "REVIEW", 2: "MANUAL WORK NEEDED"}
+
+
+SOURCE_PROBLEMS = {
+    "source_proc": "calls a stored procedure, whose body is not in the package",
+    "source_unparsed": "has SQL that could not be parsed",
+    "source_dynamic": "gets its table or query from a variable at run time",
+}
 
 
 def ind(s, n=4):
@@ -35,6 +42,17 @@ class Generator:
         self.sources = {}
         self.required = defaultdict(set)
         self.models, self.snapshots, self.tests, self.vars = [], [], [], {}
+
+    def q(self, name):
+        """Column name as it must be written in the target dialect (quoted when it is not a plain identifier)."""
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
+            return name
+        return exp.to_identifier(name or "", quoted=True).sql(dialect=self.dialect)
+
+    def placeholder(self, cols, comment):
+        """A CTE body with the right column names and types and no rows."""
+        body = ",\n".join(f"cast(null as {DTYPES.get(dt, 'varchar')}) as {self.q(n)}" for n, dt in cols) or "1 as todo_missing_columns"
+        return f"-- TODO {comment}\nselect\n{ind(body)}\nfrom (select 1 as one) as todo\nwhere 1 = 0"
 
     # ------------------------------------------------------------ resolving
     def resolve(self, tid, me=None):
@@ -62,6 +80,7 @@ class Generator:
             tree = sql
         out, n, params = sqlx.to_dbt_sql(tree, lambda t: self.resolve(f"{cat}.{t}", me), self.dialect, param_prefix=me)
         notes += n
+        self.conv_failed = any(x.startswith(("could not parse", "could not transpile")) for x in n)
         for p in params:
             self.vars[p] = None
         return out, tree
@@ -89,23 +108,39 @@ class Generator:
 
         def build(ref, out=None):
             c = df.components[ref]
-            key = (ref, out if c.kind == "split" else None)
+            redirect = c.kind == "lookup" and str(c.props.get("NoMatchBehavior", "0")) == "1"
+            key = (ref, out if c.kind == "split" or redirect else None)
             if key in names:
                 return names[key]
             ups = [build(a, o) for a, o in df.upstream(ref)]
             prev = ups[0] if ups else None
             pcols = cols_of.get(prev)
-            wkey = c.kind if c.kind != "source" else ("source_query" if c.props.get("SqlCommand") else "source_table")
-            rank[0] = max(rank[0], RANK[WEIGHTS.get(wkey, WEIGHTS["unknown"])[1]])
+            wkey = component_key(c)
+            rank[0] = max(rank[0], RANK[WEIGHTS[wkey][1]])
             cat = catalog_of(pkg.connections.get(c.connection))
+            dyn = sorted(k for k in task.prop_expressions if k.startswith(f"[{c.name}]."))
+            if dyn:
+                notes.append(f"'{c.name}': {', '.join(dyn)} is set by an expression at run time; the design-time value was used")
+                rank[0] = 2
+            if c.dynamic:
+                notes.append(f"'{c.name}': {c.dynamic}")
+                rank[0] = 2
             if c.kind == "source":
+                out_cols = [(x[0], x[1]) for o in c.outputs for x in o.columns]
+                if wkey in SOURCE_PROBLEMS:
+                    raw = " ".join((c.props.get("SqlCommand") or "").split())[:200]
+                    notes.append(f"source '{c.name}' {SOURCE_PROBLEMS[wkey]}: replace the placeholder with a model or source that returns its columns")
+                    sql = self.placeholder(out_cols, f"source '{c.name}' {SOURCE_PROBLEMS[wkey]}" + (f"; original: {raw}" if raw else ""))
+                    return add(key, c.name, sql, [n for n, _dt in out_cols] or None)
                 if c.props.get("SqlCommand"):
                     sql, tree = self.conv(c.props["SqlCommand"], cat, me, notes)
+                    if self.conv_failed:
+                        rank[0] = 2
                     cols = sqlx.select_columns(tree) if not isinstance(tree, str) else None
                 else:
                     tid = comp_tables(pkg, c)[0]
-                    cols = [x[0] for o in c.outputs for x in o.columns] or None
-                    sql = f"select {', '.join(cols) if cols else '*'}\nfrom {self.resolve(tid, me)}"
+                    cols = [n for n, _dt in out_cols] or None
+                    sql = f"select {', '.join(self.q(x) for x in cols) if cols else '*'}\nfrom {self.resolve(tid, me)}"
                 return add(key, c.name, sql, cols)
             if c.kind == "file_source":
                 tid = comp_tables(pkg, c)[0]
@@ -119,34 +154,68 @@ class Generator:
                 names[key] = prev
                 return prev
             if c.kind == "derived":
-                exprs, new = [], []
+                exprs, new, replaced = [], [], {}
+
+                def tr(name, raw):
+                    s, ok = sqlx.translate_expr(raw, self.dialect)
+                    if not ok:
+                        notes.append(f"expression for {name} was only partly translated: {raw}")
+                        rank[0] = 2
+                    return s
+
                 for o in c.outputs:
                     for name, _dt, p in o.columns:
-                        raw = p.get("FriendlyExpression") or p.get("Expression") or "null"
-                        s, ok = sqlx.translate_expr(raw, self.dialect)
-                        if not ok:
-                            notes.append(f"expression for {name} was only partly translated: {raw}")
-                            rank[0] = 2
-                        exprs.append(f"{s} as {name}")
+                        exprs.append(f"{tr(name, p.get('FriendlyExpression') or p.get('Expression') or 'null')} as {self.q(name)}")
                         new.append(name)
+                for name, p in c.in_cols:  # "replace column": the expression sits on the input column
+                    raw = p.get("FriendlyExpression") or p.get("Expression")
+                    if raw:
+                        replaced[name] = tr(name, raw)
+                if replaced and pcols:
+                    base = [f"{replaced[n]} as {self.q(n)}" if n in replaced else self.q(n) for n in pcols]
+                    return add(key, c.name, "select\n" + ind(",\n".join(base + exprs)) + f"\nfrom {prev}", pcols + new)
+                if replaced:  # column list unknown, so the old column cannot be removed safely
+                    exprs += [f"{s} as {self.q(n + '__replaced')}" for n, s in replaced.items()]
+                    notes.append(f"'{c.name}' replaces {', '.join(replaced)} in place, but the incoming column list is unknown: "
+                                 "the new values are in <column>__replaced; swap them in by hand")
+                    rank[0] = 2
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(exprs)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "lookup":
                 joins = [(n, p["JoinToReferenceColumn"]) for n, p in c.in_cols if p.get("JoinToReferenceColumn")]
-                copies = [(n, p.get("CopyFromReferenceColumn", n)) for o in c.outputs for n, _dt, p in o.columns]
-                if c.props.get("SqlCommand"):
-                    rsql, _ = self.conv(c.props["SqlCommand"], cat, me, notes)
-                    ref_sql = "(\n" + ind(rsql) + "\n)"
-                else:
-                    ref_sql = self.resolve(comp_tables(pkg, c)[0], me)
+                copies = [(n, p.get("CopyFromReferenceColumn", n)) for o in c.outputs for n, _dt, p in o.columns if "no match" not in (o.name or "").lower()]
                 rt = comp_tables(pkg, c)
-                if len(rt) == 1 and rt[0] in self.by_table and len(joins) == 1:
-                    tests.append((joins[0][0], {"relationships": {"arguments": {"to": "ref('%s')" % self.by_table[rt[0]].model, "field": joins[0][1]}, "config": {"severity": "warn"}}}))
+                if wkey == "lookup_cache":
+                    ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
+                    notes.append(f"lookup '{c.name}' reads cache connection '{c.connection}', which a Cache Transform fills at run time: "
+                                 "replace the placeholder with the model that holds those rows")
+                    ref_sql = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], f"reference rows of cache connection '{c.connection}'")) + "\n)"
+                elif c.props.get("SqlCommand"):
+                    rsql, _ = self.conv(c.props["SqlCommand"], cat, me, notes)
+                    if self.conv_failed:
+                        rank[0] = 2
+                    ref_sql = "(\n" + ind(rsql) + "\n)"
+                elif rt:
+                    ref_sql = self.resolve(rt[0], me)
+                else:
+                    notes.append(f"lookup '{c.name}': reference table not found in the package")
+                    rank[0] = 2
+                    ref_sql = "(\n" + ind(self.placeholder([(b, "") for _a, b in joins + copies], f"reference rows of lookup '{c.name}'")) + "\n)"
                 if not joins:
                     notes.append(f"lookup '{c.name}': join columns not found in the package")
                     rank[0] = 2
-                on = " and ".join(f"p.{a} = r.{b}" for a, b in joins) or "1 = 1 /* TODO join keys */"
-                sel = "".join(f",\n    r.{b} as {a}" for a, b in copies)
-                sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
+                on = " and ".join(f"p.{self.q(a)} = r.{self.q(b)}" for a, b in joins) or "1 = 1 /* TODO join keys */"
+                if redirect and out is not None and "no match" in out.lower():
+                    # rows that found no reference row leave through the no-match output
+                    where = f"\nwhere r.{self.q(joins[0][1])} is null" if joins else "\nwhere 1 = 0 /* TODO no-match rows need the join keys */"
+                    return add(key, f"{c.name} no match", f"select\n    p.*\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}{where}", pcols)
+                sel = "".join(f",\n    r.{self.q(b)} as {self.q(a)}" for a, b in copies)
+                if redirect:
+                    # unmatched rows are redirected, so only matched rows continue on this path
+                    sql = f"select\n    p.*{sel}\nfrom {prev} as p\ninner join {ref_sql} as r\n    on {on}"
+                else:
+                    if len(rt) == 1 and rt[0] in self.by_table and len(joins) == 1:
+                        tests.append((joins[0][0], {"relationships": {"arguments": {"to": "ref('%s')" % self.by_table[rt[0]].model, "field": joins[0][1]}, "config": {"severity": "warn"}}}))
+                    sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
                 return add(key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
             if c.kind == "split":
                 conds = []
@@ -214,7 +283,7 @@ class Generator:
     def run(self):
         for w in self.result["writers"]:
             pkg = self.pk[w.package]
-            task = next(t for t in pkg.tasks if t.name == w.task)
+            task = w.task_obj or next(t for t in pkg.tasks if t.name == w.task)
             m = {"name": w.model, "folder": w.folder, "package": w.package, "task": w.task, "table": w.table,
                  "config": {"materialized": "view" if w.folder == "staging" else "table"}, "tests": [], "notes": [], "extras": {}}
             if w.kind == "dataflow":

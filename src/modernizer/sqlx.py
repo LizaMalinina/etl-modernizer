@@ -60,6 +60,19 @@ def classify(sql):
     return out
 
 
+def source_kind(sql):
+    """How a data flow source query can be handled: 'query', 'proc' (stored procedure call) or 'unparsed'."""
+    if re.match(r"\s*(?:exec|execute)\b", sql or "", flags=re.I):
+        return "proc"
+    try:
+        tree = sqlglot.parse_one(sql, read="tsql")
+    except Exception:
+        return "unparsed"
+    if isinstance(tree, (exp.Execute, exp.Command)):
+        return "proc"
+    return "query" if isinstance(tree, (exp.Select, exp.Union)) or tree.find(exp.Select) is not None else "unparsed"
+
+
 def source_tables(sql):
     try:
         tree = sqlglot.parse_one(sql, read="tsql")

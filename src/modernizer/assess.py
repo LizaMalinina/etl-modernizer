@@ -32,6 +32,18 @@ WEIGHTS = {
     "oledb_command": (5, "manual", "row-by-row SQL: redesign as a set-based model"),
     "script_component": (8, "manual", "custom C#/VB code: port the logic by hand"),
     "unknown": (4, "manual", "component type not recognised"),
+    # ---- found in real packages
+    "source_proc": (6, "manual", "source is a stored procedure call: its body is not in the package and must be assessed separately"),
+    "source_unparsed": (3, "manual", "source SQL could not be parsed"),
+    "source_dynamic": (4, "manual", "table or query is supplied by a variable at run time"),
+    "lookup_cache": (3, "manual", "lookup against a cache connection: point it at the model that replaces the cached query"),
+    "cache_transform": (1, "review", "fills a lookup cache: becomes the model or CTE that the lookup joins to"),
+    "fuzzy_lookup": (8, "manual", "fuzzy matching has no dbt equivalent: redesign with exact keys, a matching service or a UDF"),
+    "sampling": (1, "review", "row sampling: decide whether the sample is still needed"),
+    "term_extraction": (8, "manual", "text mining component: no dbt equivalent"),
+    "term_lookup": (8, "manual", "text mining component: no dbt equivalent"),
+    "data_mining_query": (8, "manual", "Analysis Services data mining query: no dbt equivalent"),
+    "custom_component": (8, "manual", "third-party or in-house pipeline component: its logic is not in the package"),
     "sql_truncate": (0.5, "dropped", "dbt materialisations rebuild the table"),
     "sql_delete": (1, "review", "check whether this is a reload window or a business rule"),
     "sql_insert_select": (3, "review", "becomes a model; check load semantics (append vs rebuild)"),
@@ -50,6 +62,14 @@ WEIGHTS = {
     "ftp": (2, "ingest", "file transfer: move to an ingestion or scheduler task"),
     "file_system": (1, "orchestration", "file housekeeping: move to the scheduler"),
     "other": (3, "manual", "task type not recognised"),
+    # ---- found in real packages
+    "sql_empty": (3, "manual", "SQL statement is empty or supplied at run time (variable, file or expression)"),
+    "expression_task": (0.5, "orchestration", "sets a variable: replace with scheduler parameters or dbt vars"),
+    "execute_process": (3, "manual", "runs an external program: move the call to the scheduler and assess what the program does"),
+    "data_profiling": (1, "review", "data profiling: replace with dbt tests or a profiling tool"),
+    "custom_task": (6, "manual", "third-party or in-house task: its logic is not in the package"),
+    "constraint_expression": (0.5, "orchestration", "conditional precedence constraint: reproduce the condition in the scheduler"),
+    "unreadable_package": (8, "manual", "package file could not be read; assess it by hand"),
 }
 
 DEFAULT_EFFORT = {
@@ -73,6 +93,7 @@ class Writer:
     folder: str = ""
     comp_ref: str | None = None
     stmt: object = None
+    task_obj: object = None
     sources: list = field(default_factory=list)
 
 
@@ -89,6 +110,8 @@ def comp_tables(pkg, comp):
     p = comp.props
     if comp.kind == "file_source":
         return [f"files.landing.{sqlx.snake(comp.connection or comp.name)}"]
+    if comp.kind == "lookup" and str(p.get("ConnectionType", "0")) == "1":
+        return []  # reads a cache connection, not a table
     if p.get("SqlCommand") and comp.kind in ("source", "lookup"):
         return [f"{cat}.{t}" for t in sqlx.source_tables(p["SqlCommand"])]
     raw = p.get("OpenRowset") or p.get("TableOrViewName")
@@ -118,6 +141,29 @@ def _item(pkg, task, name, key, extra=""):
             "note": "; ".join(x for x in (note, extra) if x)}
 
 
+def component_key(c):
+    """Scoring key of a data flow component. Shared with the generator so both agree."""
+    if c.kind == "source":
+        if c.dynamic and not (c.props.get("SqlCommand") or c.props.get("OpenRowset")):
+            return "source_dynamic"
+        if c.props.get("SqlCommand"):
+            return {"proc": "source_proc", "unparsed": "source_unparsed"}.get(sqlx.source_kind(c.props["SqlCommand"]), "source_query")
+        return "source_table"
+    if c.kind == "lookup" and str(c.props.get("ConnectionType", "0")) == "1":
+        return "lookup_cache"
+    return c.kind if c.kind in WEIGHTS else "unknown"
+
+
+def _task_extra(t):
+    """Notes that apply to any task: where it runs and what is only known at run time."""
+    extra = []
+    if t.event:
+        extra.append(f"runs in the {t.event} event handler" + (f" of '{t.container}'" if t.container else ""))
+    if t.prop_expressions:
+        extra.append("set by expression at run time: " + ", ".join(sorted(t.prop_expressions)))
+    return extra
+
+
 def model_name(table, taken):
     _cat, schema, name = table.split(".", 2)
     n = sqlx.snake(name)
@@ -144,15 +190,27 @@ def assess(packages: list[Package], effort=None):
         for t in pkg.tasks:
             if t.kind == "dataflow" and t.dataflow:
                 df = t.dataflow
+                if t.prop_expressions:  # for example "[Lookup].[SqlCommand]": the query is built at run time
+                    dyn = any(k.endswith(("[SqlCommand]", "[OpenRowset]")) for k in t.prop_expressions)
+                    items.append(_item(pkg.name, t.name, t.name, "source_dynamic" if dyn else "expression_task",
+                                       "set by expression at run time: " + ", ".join(sorted(t.prop_expressions))))
                 for c in df.components.values():
-                    key = c.kind
-                    extra = ""
-                    if c.kind == "source":
-                        key = "source_query" if c.props.get("SqlCommand") else "source_table"
-                    elif c.kind == "script_component":
+                    key = component_key(c)
+                    extra = [f"runs in the {t.event} event handler"] if t.event else []
+                    if c.kind == "script_component":
                         n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
-                        extra = f"{n} lines of code" if n else ""
-                    it = _item(pkg.name, t.name, c.name, key, extra)
+                        if n:
+                            extra.append(f"{n} lines of code")
+                    if c.kind in ("unknown", "custom_component"):
+                        extra.append(c.user_type or c.class_id)
+                    if c.dynamic:
+                        extra.append(c.dynamic)
+                    replaced = [n for n, p in c.in_cols if c.kind == "derived" and (p.get("FriendlyExpression") or p.get("Expression"))]
+                    if replaced:
+                        extra.append(f"replaces column(s) in place: {', '.join(replaced)}")
+                    it = _item(pkg.name, t.name, c.name, key, "; ".join(extra))
+                    if replaced:
+                        it["points"] += 0.5 * len(replaced)
                     if c.kind == "derived":
                         n = sum(1 for o in c.outputs for _c in o.columns)
                         it["points"] += 0.5 * max(0, n - 1)
@@ -166,7 +224,7 @@ def assess(packages: list[Package], effort=None):
                         reads[pkg.name].add(tb)
                     if c.kind == "destination" and dest_table(pkg, c):
                         tbl = dest_table(pkg, c)
-                        w = Writer(pkg.name, t.name, "dataflow", tbl, comp_ref=c.ref, sources=srcs)
+                        w = Writer(pkg.name, t.name, "dataflow", tbl, comp_ref=c.ref, sources=srcs, task_obj=t)
                         w.model, w.folder = model_name(tbl, taken)
                         writers.append(w)
                         edges += [{"src": s, "dst": tbl, "package": pkg.name, "via": t.name} for s in srcs]
@@ -175,27 +233,39 @@ def assess(packages: list[Package], effort=None):
                         edges += [{"src": s, "dst": dst, "package": pkg.name, "via": t.name} for s in srcs]
             elif t.kind == "sql":
                 cat = catalog_of(pkg.connections.get(t.connection))
-                for kind, tgt, srcs, ast, raw in sqlx.classify(t.sql or ""):
+                notes = "; ".join(_task_extra(t))
+                dynamic = t.sql_source != "DirectInput" or any("SqlStatementSource" in k for k in t.prop_expressions)
+                statements = [] if dynamic else sqlx.classify(t.sql or "")
+                if not statements:  # nothing to analyse: score it, never skip it
+                    why = f"statement source is {t.sql_source}" if t.sql_source != "DirectInput" else ""
+                    items.append(_item(pkg.name, t.name, t.name, "sql_empty", "; ".join(x for x in (why, notes) if x)))
+                for kind, tgt, srcs, ast, raw in statements:
                     first = " ".join(raw.split())[:70]
-                    items.append(_item(pkg.name, t.name, first, f"sql_{kind}"))
+                    items.append(_item(pkg.name, t.name, first, f"sql_{kind}", notes))
                     full = [f"{cat}.{s}" for s in srcs]
                     for s in full:
                         reads[pkg.name].add(s)
                     if kind in ("insert_select", "merge") and tgt:
                         tbl = f"{cat}.{tgt}"
-                        w = Writer(pkg.name, t.name, kind, tbl, stmt=ast, sources=full)
+                        w = Writer(pkg.name, t.name, kind, tbl, stmt=ast, sources=full, task_obj=t)
                         w.model, w.folder = model_name(tbl, taken)
                         writers.append(w)
                         edges += [{"src": s, "dst": tbl, "package": pkg.name, "via": t.name} for s in full if s != tbl]
                     elif kind == "update" and tgt:
                         edges += [{"src": s, "dst": f"{cat}.{tgt}", "package": pkg.name, "via": t.name} for s in full]
             else:
-                extra = ""
+                extra = _task_extra(t)
                 if t.kind == "script_task" and t.script_lines:
-                    extra = f"{t.script_lines} lines of code"
+                    extra.append(f"{t.script_lines} lines of code")
                 if t.kind == "execute_package":
-                    extra = f"runs {t.child_package}"
-                items.append(_item(pkg.name, t.name, t.name, t.kind if t.kind in WEIGHTS else "other", extra))
+                    extra.append(f"runs {t.child_package}")
+                if t.kind in ("other", "custom_task"):
+                    extra.append(t.exec_type.split(",")[0])
+                if t.note:
+                    extra.append(t.note)
+                items.append(_item(pkg.name, t.name, t.name, t.kind if t.kind in WEIGHTS else "other", "; ".join(extra)))
+        for _a, _b, expr in pkg.constraint_expressions:
+            items.append(_item(pkg.name, "(control flow)", " ".join(expr.split())[:70], "constraint_expression"))
 
     # ---- package dependencies and migration waves
     written = {w.table: w.package for w in writers}
@@ -204,7 +274,8 @@ def assess(packages: list[Package], effort=None):
         for tb in reads[p.name]:
             if tb in written and written[tb] != p.name:
                 deps[p.name].add(written[tb])
-    orchestrators = [p.name for p in packages if p.tasks and all(t.kind in ("execute_package", "ftp", "send_mail", "file_system", "sequence") for t in p.tasks)]
+    orchestrators = [p.name for p in packages if p.tasks and all(t.kind in ("execute_package", "ftp", "send_mail", "file_system", "sequence", "expression_task") for t in p.tasks)
+                     and any(t.kind != "expression_task" for t in p.tasks)]
     waves, placed = [], set(orchestrators)
     remaining = [p.name for p in packages if p.name not in placed]
     while remaining:

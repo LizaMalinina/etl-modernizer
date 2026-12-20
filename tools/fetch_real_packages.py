@@ -42,14 +42,18 @@ def main():
         tree = json.loads(get(f"https://api.github.com/repos/{repo}/git/trees/{sha}?recursive=1"))
         if tree.get("truncated"):
             raise SystemExit(f"{repo}: tree listing truncated, cannot enumerate packages")
-        paths = [t["path"] for t in tree["tree"] if t["type"] == "blob" and t["path"].lower().endswith(".dtsx")]
+        blobs = [t["path"] for t in tree["tree"] if t["type"] == "blob"]
+        paths = [p for p in blobs if p.lower().endswith(".dtsx")]
+        folders = {p.rsplit("/", 1)[0] for p in paths}
+        # project connection managers and parameters that sit next to the packages
+        extras = [p for p in blobs if p.lower().endswith((".conmgr", ".params")) and p.rsplit("/", 1)[0] in folders]
         base = out / repo.replace("/", "__")
-        for p in paths:
+        for p in paths + extras:
             target = base / p
             if not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(get(f"https://raw.githubusercontent.com/{repo}/{sha}/{urllib.parse.quote(p)}"))
-        print(f"{repo}@{sha[:10]} ({licence}): {len(paths)} packages")
+        print(f"{repo}@{sha[:10]} ({licence}): {len(paths)} packages, {len(extras)} project files")
         total += len(paths)
     print(f"{total} packages in {out}")
 

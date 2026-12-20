@@ -1,4 +1,9 @@
-"""Parse SSIS .dtsx packages (SSIS 2012+ XML layout) into plain dataclasses."""
+"""Parse SSIS .dtsx packages (package format 6 and 8, SSIS 2012 and later) into plain dataclasses.
+
+Anything the parser does not understand is kept and labelled (kind "unknown",
+"other", "custom_component", "custom_task" or "unreadable_package") so that the
+assessment can score it as manual work. Nothing is dropped silently.
+"""
 from __future__ import annotations
 
 import re
@@ -30,6 +35,41 @@ COMPONENT_KINDS = {
     "Microsoft.RowCount": "rowcount",
     "Microsoft.SCD": "scd",
     "Microsoft.OLEDBCommand": "oledb_command",
+    # seen in real packages (see tests/fixtures/real)
+    "Microsoft.Cache": "cache_transform",
+    "Microsoft.FuzzyLookup": "fuzzy_lookup",
+    "Microsoft.PctSampling": "sampling",
+    "Microsoft.TermExtraction": "term_extraction",
+    "Microsoft.TermLookup": "term_lookup",
+    "Microsoft.PXPipelineDMQuery": "data_mining_query",
+    # package format 6 identifies components by GUID
+    "{165A526D-D5DE-47FF-96A6-F8274C19826B}": "source",
+    "{4ADA7EAA-136C-4215-8098-D7A7C27FC0D1}": "destination",
+    "{49928E82-9C4E-49F0-AABE-3812B82707EC}": "derived",
+    "{62B1106C-7DB8-4EC8-ADD6-4C664DFFC54A}": "convert",
+}
+# Fallback for GUID class ids that are not in the table above: the first part
+# of the component's contactInfo attribute is its display name.
+CONTACT_KINDS = {
+    "OLE DB Source": "source",
+    "OLE DB Destination": "destination",
+    "Flat File Source": "file_source",
+    "Flat File Destination": "file_destination",
+    "Excel Source": "file_source",
+    "Excel Destination": "file_destination",
+    "Lookup": "lookup",
+    "Derived Column": "derived",
+    "Conditional Split": "split",
+    "Aggregate": "aggregate",
+    "Sort": "sort",
+    "Union All": "union",
+    "Merge Join": "merge_join",
+    "Merge": "union",
+    "Multicast": "multicast",
+    "Data Conversion": "convert",
+    "Row Count": "rowcount",
+    "Slowly Changing Dimension": "scd",
+    "OLE DB Command": "oledb_command",
 }
 TASK_KINDS = {
     "Microsoft.Pipeline": "dataflow",
@@ -42,7 +82,26 @@ TASK_KINDS = {
     "STOCK:FOREACHLOOP": "foreach",
     "STOCK:FORLOOP": "forloop",
     "STOCK:SEQUENCE": "sequence",
+    # seen in real packages
+    "Microsoft.ExpressionTask": "expression_task",
+    "Microsoft.ExecuteProcess": "execute_process",
+    "Microsoft.DataProfilingTask": "data_profiling",
 }
+# Package format 6 names stock tasks by their .NET class, for example
+# "Microsoft.SqlServer.Dts.Tasks.ExecuteSQLTask.ExecuteSQLTask, Microsoft.SqlServer.SQLTask, Version=...".
+TASK_CLASS_KINDS = {
+    "ExecuteSQLTask": "sql",
+    "ScriptTask": "script_task",
+    "ExecutePackageTask": "execute_package",
+    "SendMailTask": "send_mail",
+    "FtpTask": "ftp",
+    "FileSystemTask": "file_system",
+    "ExpressionTask": "expression_task",
+    "ExecuteProcess": "execute_process",
+    "DataProfilingTask": "data_profiling",
+}
+CONTAINERS = ("foreach", "forloop", "sequence")
+MIN_FORMAT = 6
 
 
 @dataclass
@@ -51,6 +110,7 @@ class Connection:
     kind: str
     connection_string: str
     dtsid: str = ""
+    scope: str = "package"  # package | project
 
 
 @dataclass
@@ -70,6 +130,8 @@ class Component:
     connection: str | None
     in_cols: list  # [(name, props)]
     outputs: list  # [Output]
+    user_type: str = ""  # UserComponentTypeName of a managed component
+    dynamic: str = ""  # why the table or query is only known at run time, if so
 
 
 @dataclass
@@ -93,6 +155,10 @@ class Task:
     child_package: str | None = None
     script_lines: int = 0
     container: str | None = None
+    event: str | None = None  # name of the event handler the task runs in, if any
+    sql_source: str = "DirectInput"  # DirectInput | Variable | FileConnection
+    prop_expressions: dict = field(default_factory=dict)  # property name -> SSIS expression
+    note: str = ""
 
 
 @dataclass
@@ -102,6 +168,9 @@ class Package:
     connections: dict
     tasks: list
     constraints: list  # (from_ref, to_ref)
+    variables: dict = field(default_factory=dict)  # "Namespace::Name" -> value, or None when it is an expression
+    constraint_expressions: list = field(default_factory=list)  # (from_ref, to_ref, expression)
+    format_version: int | None = None
 
 
 def _props(el):
@@ -113,20 +182,47 @@ def _props(el):
     return out
 
 
+def component_kind(cls, user_type="", contact=""):
+    """Normalised kind of a data flow component."""
+    kind = COMPONENT_KINDS.get(cls)
+    if kind:
+        return kind
+    if "ScriptComponentHost" in user_type or "ScriptComponent" in cls:
+        return "script_component"
+    if "DataReaderSourceAdapter" in user_type or "ADONETSource" in user_type:
+        return "source"
+    if "ADONETDestination" in user_type:
+        return "destination"
+    if "AzBlobSrc" in user_type:  # Azure Feature Pack: files in blob storage
+        return "file_source"
+    if "AzBlobDest" in user_type:
+        return "file_destination"
+    if cls == "Microsoft.ManagedComponentHost" or user_type:
+        return "custom_component"
+    if cls.startswith("{"):
+        return CONTACT_KINDS.get(contact.split(";")[0].strip(), "unknown")
+    return "unknown"
+
+
+def task_kind(etype):
+    """Normalised kind of a control flow executable."""
+    if etype in TASK_KINDS:
+        return TASK_KINDS[etype]
+    head = etype.split(",")[0].strip()
+    if head.startswith("SSIS.Pipeline"):  # "SSIS.Pipeline.3" in package format 6
+        return "dataflow"
+    if head.startswith("Microsoft."):
+        return TASK_CLASS_KINDS.get(head.rsplit(".", 1)[-1], "other")
+    if "," in etype:  # assembly-qualified name that is not Microsoft's: third-party or in-house task
+        return "custom_task"
+    return "other"
+
+
 def _component(el):
     cls = el.get("componentClassID", "")
     props = _props(el)
-    kind = COMPONENT_KINDS.get(cls)
-    if kind is None:
-        user = props.get("UserComponentTypeName", "")
-        if "ScriptComponentHost" in user or "ScriptComponent" in cls:
-            kind = "script_component"
-        elif "DataReaderSourceAdapter" in user or "ADONETSource" in user:
-            kind = "source"
-        elif "ADONETDestination" in user:
-            kind = "destination"
-        else:
-            kind = "unknown"
+    user = props.get("UserComponentTypeName", "")
+    kind = component_kind(cls, user, el.get("contactInfo", ""))
     conn = None
     c = el.find("connections/connection")
     if c is not None:
@@ -139,7 +235,7 @@ def _component(el):
             continue
         cols = [(oc.get("name"), oc.get("dataType", ""), _props(oc)) for oc in o.findall("outputColumns/outputColumn")]
         outputs.append(Output(o.get("name"), _props(o), cols))
-    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs)
+    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0])
 
 
 def _dataflow(pipeline):
@@ -155,14 +251,46 @@ def _dataflow(pipeline):
     return df
 
 
-def _walk(parent, conn_by_id, tasks, container=None):
-    execs = parent.find(f"{DTS}Executables")
-    if execs is None:
+def _apply_access_mode(comp, variables):
+    """Make SqlCommand / OpenRowset reflect the component's AccessMode.
+
+    Packages often keep a stale SqlCommand after the access mode was switched
+    to a table, and the other way round. When the table or query comes from a
+    variable, use the variable's design-time value if the package has one and
+    record that the real value is only known at run time.
+    """
+    mode = comp.props.get("AccessMode")
+    if mode is None or comp.kind not in ("source", "destination"):
         return
-    for e in execs.findall(f"{DTS}Executable"):
+    p = comp.props
+
+    def from_variable(prop, target):
+        var = p.get(prop, "")
+        value = variables.get(var)
+        p["SqlCommand" if target == "OpenRowset" else "OpenRowset"] = ""
+        p[target] = value or ""
+        comp.dynamic = (f"{'table' if target == 'OpenRowset' else 'query'} comes from variable {var or '?'} at run time"
+                        + ("; its design-time value was used" if value else "; it has no design-time value in the package"))
+
+    table_modes, table_var_modes = (("0",), ("1",)) if comp.kind == "source" else (("0", "3"), ("1", "4"))
+    if mode in table_modes:
+        p["SqlCommand"] = ""
+    elif mode in table_var_modes:
+        from_variable("OpenRowsetVariable", "OpenRowset")
+    elif mode == "2":
+        p["OpenRowset"] = ""
+    elif mode == "3" and comp.kind == "source":
+        from_variable("SqlCommandVariable", "SqlCommand")
+
+
+def _walk(parent, conn_by_id, tasks, container=None, event=None):
+    """Collect the executables under `parent`, including those inside containers and event handlers."""
+    execs = parent.find(f"{DTS}Executables")
+    for e in (execs.findall(f"{DTS}Executable") if execs is not None else []):
         etype = e.get(f"{DTS}ExecutableType") or e.get(f"{DTS}CreationName") or ""
-        kind = TASK_KINDS.get(etype, "other")
-        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container)
+        kind = task_kind(etype)
+        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container, event=event)
+        t.prop_expressions = {pe.get(f"{DTS}Name"): (pe.text or "").strip() for pe in e.findall(f"{DTS}PropertyExpression")}
         od = e.find(f"{DTS}ObjectData")
         if od is not None:
             if kind == "dataflow" and od.find("pipeline") is not None:
@@ -171,6 +299,7 @@ def _walk(parent, conn_by_id, tasks, container=None):
                 d = od.find(f"{SQLTASK}SqlTaskData")
                 if d is not None:
                     t.sql = d.get(f"{SQLTASK}SqlStatementSource")
+                    t.sql_source = d.get(f"{SQLTASK}SqlStmtSourceType", "DirectInput")
                     cid = d.get(f"{SQLTASK}Connection", "")
                     t.connection = conn_by_id.get(cid, cid)
             elif kind == "script_task":
@@ -180,34 +309,130 @@ def _walk(parent, conn_by_id, tasks, container=None):
                 pn = od.find("ExecutePackageTask/PackageName")
                 t.child_package = (pn.text or "").strip() if pn is not None else None
         tasks.append(t)
-        if kind in ("foreach", "forloop", "sequence"):
-            _walk(e, conn_by_id, tasks, container=t.name)
+        if kind in CONTAINERS:
+            _walk(e, conn_by_id, tasks, container=t.name, event=event)
+        _walk_handlers(e, conn_by_id, tasks, owner=t.name)
 
 
-def parse_package(path):
+def _walk_handlers(parent, conn_by_id, tasks, owner=None):
+    handlers = parent.find(f"{DTS}EventHandlers")
+    for h in (handlers.findall(f"{DTS}EventHandler") if handlers is not None else []):
+        name = h.get(f"{DTS}EventName") or h.get(f"{DTS}CreationName") or "event"
+        _walk(h, conn_by_id, tasks, container=owner, event=name)
+
+
+def _connection(cm, scope="package"):
+    inner = cm.find(f"{DTS}ObjectData/{DTS}ConnectionManager")
+    cs = inner.get(f"{DTS}ConnectionString", "") if inner is not None else ""
+    return Connection(cm.get(f"{DTS}ObjectName"), cm.get(f"{DTS}CreationName", ""), cs, cm.get(f"{DTS}DTSID", ""), scope)
+
+
+def _read_xml(path):
+    """Parse an XML file, refusing document type declarations.
+
+    Packages come from outside; a DTD is never part of a .dtsx file and is the
+    vehicle for entity-expansion attacks, so its presence is treated as an error.
+    """
+    data = Path(path).read_bytes()
+    head = data[:4096]
+    text = head.decode("utf-16", "ignore") if head[:2] in (b"\xff\xfe", b"\xfe\xff") else head.decode("utf-8", "ignore")
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise ValueError("document type declarations are not allowed in a package file")
+    return ET.fromstring(data)
+
+
+def parse_connection_manager(path):
+    """Parse a project-level connection manager file (.conmgr)."""
+    root = _read_xml(path)
+    if root.tag != f"{DTS}ConnectionManager":
+        raise ValueError(f"{Path(path).name}: not a connection manager file")
+    return _connection(root, scope="project")
+
+
+def parse_package(path, project_connections=None):
+    """Parse one package. project_connections: {name: Connection} shared by the SSIS project."""
     path = Path(path)
-    root = ET.parse(path).getroot()
+    root = _read_xml(path)
     if root.tag != f"{DTS}Executable":
-        raise ValueError(f"{path.name}: not an SSIS 2012+ package (root is {root.tag})")
+        what = "an encrypted package" if "EncryptedData" in root.tag else f"not an SSIS package (root is {root.tag})"
+        raise ValueError(f"{path.name}: {what}")
+    version = None
+    for p in root.findall(f"{DTS}Property"):
+        if p.get(f"{DTS}Name") == "PackageFormatVersion" and (p.text or "").strip().isdigit():
+            version = int(p.text.strip())
+    if version is not None and version < MIN_FORMAT:
+        raise ValueError(f"{path.name}: package format {version} (SSIS 2005/2008) is not supported; upgrade the package first")
     conns, by_id = {}, {}
+    for c in (project_connections or {}).values():
+        conns[c.name] = c
+        by_id[c.dtsid] = c.name
     cms = root.find(f"{DTS}ConnectionManagers")
     for cm in (cms.findall(f"{DTS}ConnectionManager") if cms is not None else []):
-        name = cm.get(f"{DTS}ObjectName")
-        inner = cm.find(f"{DTS}ObjectData/{DTS}ConnectionManager")
-        cs = inner.get(f"{DTS}ConnectionString", "") if inner is not None else ""
-        conns[name] = Connection(name, cm.get(f"{DTS}CreationName", ""), cs, cm.get(f"{DTS}DTSID", ""))
-        by_id[cm.get(f"{DTS}DTSID", "")] = name
+        c = _connection(cm)
+        conns[c.name] = c
+        by_id[c.dtsid] = c.name
+    variables = {}
+    for v in root.iter(f"{DTS}Variable"):
+        key = f"{v.get(f'{DTS}Namespace') or 'User'}::{v.get(f'{DTS}ObjectName')}"
+        is_expr = (v.get(f"{DTS}EvaluateAsExpression") or "").lower() in ("true", "1", "-1")
+        val = v.find(f"{DTS}VariableValue")
+        variables[key] = None if is_expr else ((val.text or "").strip() if val is not None else "")
     tasks = []
     _walk(root, by_id, tasks)
-    constraints = []
+    _walk_handlers(root, by_id, tasks)
+    for t in tasks:
+        if t.dataflow:
+            for comp in t.dataflow.components.values():
+                _apply_access_mode(comp, variables)
+    constraints, constraint_expressions = [], []
     pcs = root.find(f"{DTS}PrecedenceConstraints")
     for pc in (pcs.findall(f"{DTS}PrecedenceConstraint") if pcs is not None else []):
         constraints.append((pc.get(f"{DTS}From"), pc.get(f"{DTS}To")))
-    return Package(root.get(f"{DTS}ObjectName") or path.stem, str(path), conns, tasks, constraints)
+    for pc in root.iter(f"{DTS}PrecedenceConstraint"):
+        if (pc.get(f"{DTS}Expression") or "").strip():
+            constraint_expressions.append((pc.get(f"{DTS}From"), pc.get(f"{DTS}To"), pc.get(f"{DTS}Expression").strip()))
+    used = {t.connection for t in tasks if t.connection}
+    used |= {c.connection for t in tasks if t.dataflow for c in t.dataflow.components.values() if c.connection}
+    conns = {n: c for n, c in conns.items() if c.scope == "package" or n in used}
+    return Package(root.get(f"{DTS}ObjectName") or path.stem, str(path), conns, tasks, constraints,
+                   variables=variables, constraint_expressions=constraint_expressions, format_version=version)
+
+
+def unreadable_package(path, reason):
+    """Stand-in for a file that could not be parsed, so that it is scored instead of skipped."""
+    path = Path(path)
+    task = Task(str(path), path.name, "unreadable_package", "", note=reason)
+    return Package(path.stem, str(path), {}, [task], [])
 
 
 def parse_folder(folder):
+    """Parse every .dtsx under `folder`.
+
+    Project connection managers (*.conmgr next to the packages) are attached to
+    the packages that use them. A file that cannot be parsed becomes a package
+    with a single "unreadable_package" task. Packages that share a name are
+    renamed to their path relative to `folder` so that each name is unique.
+    """
+    folder = Path(folder)
+    project = {}
     pkgs = []
-    for p in sorted(Path(folder).rglob("*.dtsx")):
-        pkgs.append(parse_package(p))
+    for p in sorted(folder.rglob("*.dtsx")):
+        if p.parent not in project:
+            project[p.parent] = {}
+            for cm in sorted(p.parent.glob("*.conmgr")):
+                try:
+                    c = parse_connection_manager(cm)
+                    project[p.parent][c.name] = c
+                except (ET.ParseError, ValueError):
+                    pass
+        try:
+            pkgs.append(parse_package(p, project[p.parent]))
+        except (ET.ParseError, ValueError, OSError) as e:
+            pkgs.append(unreadable_package(p, f"{type(e).__name__}: {e}"))
+    counts = {}
+    for pkg in pkgs:
+        counts[pkg.name] = counts.get(pkg.name, 0) + 1
+    for pkg in pkgs:
+        if counts[pkg.name] > 1:
+            pkg.name = Path(pkg.path).relative_to(folder).with_suffix("").as_posix()
     return pkgs
