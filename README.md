@@ -39,6 +39,8 @@ Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `d
 | `INSERT ... SELECT`, `MERGE` in Execute SQL tasks | table or incremental model with a unique key |
 | "Insert only new keys" (`NOT EXISTS` against the target) | incremental model, anti-join removed |
 | Reject rows to a flat file | warn-level singular test |
+| Export to a flat file or blob storage | model holding the exported rows; the export itself is listed for the scheduler |
+| Union All | `union all` with the package's column mapping; unmapped columns are NULL |
 | Truncate, sort, multicast, row count | dropped, with the reason |
 | Execute Package, precedence constraints | replaced by the dbt DAG; listed for the scheduler |
 
@@ -55,7 +57,11 @@ Each of these is counted, scored and listed as manual work. Nothing is skipped.
 - Stored procedures, whether called from an Execute SQL task or used as a data
   flow source. Their bodies are not in the package. A source that calls a
   procedure becomes a typed, empty placeholder so the rest of the model still
-  compiles.
+  compiles. With `--procedures <folder of .sql>` each call is sized from the
+  procedure's body (statements, cursors, loops, dynamic SQL) instead of a flat
+  score; procedures are still not translated.
+- Loads that read and write the same table (a cycle in dbt terms), tables
+  loaded by several tasks, and merge joins, whose keys are not in the package.
 - Fuzzy Lookup, Term Extraction, Term Lookup, Data Mining Query, lookups
   against a cache connection.
 - Tables or queries supplied by a variable or a property expression at run time.
@@ -106,6 +112,28 @@ chapters. Results before and after the hardening work, from
 | Repositories that run as one estate (all packages together) | 3 of 4 | 4 of 4 |
 | Data flow expressions translated with confidence | not comparable (see below) | 48 of 95 |
 
+### Does the generated SQL run?
+
+`tools/build_real_projects.py` generates a DuckDB project for each of the 105
+distinct packages, creates every source table empty with the columns and types
+the package mentions (`modernizer.standin`), and runs `dbt build`. This checks
+that the SQL parses, that every referenced column exists and that types agree
+where the package states them. It says nothing about results, because the
+tables are empty.
+
+| Generator status | Models | Built, first run | Built, after fixes |
+|---|---|---|---|
+| AUTO | 6 | 6 of 10 | 6 of 6 |
+| REVIEW | 22 | 15 of 25 | 18 of 22 |
+| MANUAL WORK NEEDED | 83 | 62 of 69 | 70 of 83 |
+| All | 111 | 83 of 104 | 94 of 111 |
+
+Model counts differ between the runs because exports became models and
+several models were reclassified. The four REVIEW models that do not build are
+skipped by dbt because a MANUAL model they depend on fails; none has an error
+of its own. The MANUAL failures are merge joins without keys, a flow without a
+source and a lookup on a column that the generator cannot trace.
+
 What the real packages exposed:
 
 - Tasks inside event handlers and data flows of package format 6 were not
@@ -116,6 +144,11 @@ What the real packages exposed:
 - Lookups were always a left join, whatever the package said about unmatched
   rows.
 - A derived column that replaces a column in place lost its expression.
+- Running the generated SQL found more: T-SQL `+` used for string
+  concatenation, Union All inputs with different columns, `Table.Column`
+  references that broke when the table became a `ref()`, SSIS variables without
+  a default, loads that read and write the same table, and models marked AUTO
+  or REVIEW that could not be valid (missing input, merge join without keys).
 - Project-level connection managers (`.conmgr`) were not read, so tables landed
   in a catalog called `unknown`.
 - The old expression translator reported unknown functions as translated. The
@@ -138,14 +171,17 @@ at pinned commits.
   the new component and task types are estimates too.
 - **Procedure-driven estates score as mostly manual.** On the WideWorldImporters
   ETL, 91 % of the points are manual, because its logic is in 53 stored
-  procedure calls that the package only invokes.
+  procedure calls that the package only invokes. With the published procedure
+  source (`--procedures`) all 53 calls are sized from their bodies and the
+  share is 85 % manual; the sizing is a statement inventory by pattern
+  matching, not a parse.
 - **Expression coverage is narrow.** The corpus has 95 data flow expressions
   but only 15 distinct ones. Functions outside the tested list are flagged, not
   guessed.
-- **Generated SQL was executed only for the synthetic estate.** The demo builds
-  the generated project on DuckDB. Models generated from the real packages were
-  written for DuckDB and Fabric but not run, because their source databases are
-  not available.
+- **Real-package SQL runs on empty tables only.** The demo builds the synthetic
+  estate with data. Models from the real packages are built on DuckDB against
+  empty stand-in tables, so validity is checked and results are not. Nothing
+  was run on Fabric or any other target.
 - **Reconciliation queries were not run on SQL Server.** The old-side T-SQL is
   tested by transpiling it to DuckDB. Models built from Execute SQL tasks have
   no column types, so only non-null counts are compared for them.
@@ -154,8 +190,12 @@ at pinned commits.
 - **Control flow is not reproduced.** Loops, conditional precedence
   constraints, event handlers and Expression tasks are listed for the
   scheduler.
-- **File destinations are treated as reject files.** A real export to a file or
-  to blob storage becomes a warn-level test and needs an export job instead.
+- **Reject files are recognised by name.** A file destination is a reject file
+  when its name, its connection or the output feeding it says so (reject,
+  error, invalid, no match and similar), or when a lookup's no-match output
+  feeds it. Everything else is treated as an export.
+- **Generated projects do not follow the reference naming rules** (#4): models
+  are named after the tables they replace.
 - It reads package files only. Row volumes, runtimes and data quality are
   invisible to it.
 - The live TLS scan must run on a machine with OpenSSL 3.5+, otherwise it
@@ -166,18 +206,18 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 120 tests, including the real-package fixtures
+pytest -q            # 125 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 
 The demo ends with `PASS=17 WARN=1`; the warning is the reject-row test firing
 on purpose. `.github/workflows/tests.yml` runs both on Python 3.11, 3.12 and
-3.13 for every pull request. The workflow has not run on GitHub yet, because
-the repository has not been pushed.
+3.13 for every pull request.
 
 ```
 python tools/fetch_real_packages.py                    # download the 137 real packages
-python tools/corpus_report.py .cache/real_packages     # reproduce the table above
+python tools/corpus_report.py .cache/real_packages     # reproduce the first table above
+python tools/build_real_projects.py .cache/real_packages   # build the generated SQL (about four minutes)
 ```
 
 ## Crypto inventory alone
@@ -190,11 +230,8 @@ Priority combines the weakness with how long the data must stay confidential:
 P0 is plaintext today, P1 is classical key exchange on data that must stay
 secret for 10+ years, P3 is authentication only.
 
-## Next steps worth building
+## Open work
 
-1. Run on a real estate and calibrate `effort.yml`.
-2. Parse stored procedure bodies when the database project or a schema export
-   is available, so procedure-driven estates can be sized.
-3. Column types for models built from Execute SQL tasks, to give their
-   reconciliation the same checks as data flow models.
-4. More inputs: Azure Data Factory pipelines, Informatica, ODI.
+Tracked as issues, not here: effort calibration (#6), column types for models
+built from Execute SQL tasks (#7), more input formats (#8), reference naming
+rules for generated projects (#4).

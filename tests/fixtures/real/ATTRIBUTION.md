@@ -43,5 +43,10 @@ Each one contains something the tool had not seen in its synthetic samples.
 | `BDC_Load.dtsx` | Execute Process task, stored procedure source |
 | `CopyFiles.dtsx` | Azure Blob source and destination |
 
+`sql-server-samples/procedures/` holds the 29 stored procedures of the two
+WideWorldImporters `Integration` schemas (from `wwi-ssdt` and `wwi-dw-ssdt` in
+the same repository and commit, unchanged). The daily ETL package calls them;
+they are used to test procedure sizing.
+
 The full corpus (137 files) is not committed. `tools/fetch_real_packages.py`
 downloads it at the commits above.

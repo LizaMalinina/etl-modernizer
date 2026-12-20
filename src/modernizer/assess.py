@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from . import sqlx
+from . import procs, sqlx
 from .dtsx import Package
 
 # kind -> (complexity points, conversion mode, note)
@@ -64,6 +64,9 @@ WEIGHTS = {
     "file_system": (1, "orchestration", "file housekeeping: move to the scheduler"),
     "other": (3, "manual", "task type not recognised"),
     # ---- found in real packages
+    "proc_dml": (6, "manual", "stored procedure with data changes or procedural logic: rewrite it as models"),
+    "proc_query": (2, "review", "stored procedure that only returns rows: its SELECT can replace the call"),
+    "proc_repeat": (0.5, "review", "another call of a procedure that is already counted"),
     "sql_empty": (3, "manual", "SQL statement is empty or supplied at run time (variable, file or expression)"),
     "expression_task": (0.5, "orchestration", "sets a variable: replace with scheduler parameters or dbt vars"),
     "execute_process": (3, "manual", "runs an external program: move the call to the scheduler and assess what the program does"),
@@ -199,10 +202,27 @@ def model_name(table, taken):
     return n, folder
 
 
-def assess(packages: list[Package], effort=None):
+def _size_procedure_calls(items, calls, procedures):
+    """Replace the flat score of a procedure call by one taken from the procedure's source, when it is known."""
+    seen = set()
+    for it, sql in calls:
+        proc = procedures.get(procs.called_procedure(sql) or "")
+        if proc is None:
+            continue
+        if proc.name in seen:
+            key, pts, extra = "proc_repeat", WEIGHTS["proc_repeat"][0], f"{proc.name}, counted at its first call"
+        else:
+            seen.add(proc.name)
+            key = "proc_dml" if proc.changes_data else "proc_query"
+            pts, extra = proc.points, f"{proc.name} sized from {proc.path}: {proc.summary}"
+        it.update(kind=key, mode=WEIGHTS[key][1], points=pts, note=f"{WEIGHTS[key][2]}; {extra}")
+
+
+def assess(packages: list[Package], effort=None, procedures=None):
     effort = {**DEFAULT_EFFORT, **(effort or {})}
     effort["hours_per_point"] = {**DEFAULT_EFFORT["hours_per_point"], **effort.get("hours_per_point", {})}
     items, writers, edges, reads = [], [], [], defaultdict(set)
+    proc_calls = []  # (item, SQL of the call)
     taken = set()
     for pkg in packages:
         for t in pkg.tasks:
@@ -231,6 +251,8 @@ def assess(packages: list[Package], effort=None):
                     it = _item(pkg.name, t.name, c.name, key, "; ".join(extra))
                     if replaced:
                         it["points"] += 0.5 * len(replaced)
+                    if key == "source_proc":
+                        proc_calls.append((it, c.props.get("SqlCommand", "")))
                     if c.kind == "derived":
                         n = sum(1 for o in c.outputs for _c in o.columns)
                         it["points"] += 0.5 * max(0, n - 1)
@@ -266,6 +288,8 @@ def assess(packages: list[Package], effort=None):
                 for kind, tgt, srcs, ast, raw in statements:
                     first = " ".join(raw.split())[:70]
                     items.append(_item(pkg.name, t.name, first, f"sql_{kind}", notes))
+                    if kind == "exec_proc":
+                        proc_calls.append((items[-1], raw))
                     full = [f"{cat}.{s}" for s in srcs]
                     for s in full:
                         reads[pkg.name].add(s)
@@ -290,6 +314,9 @@ def assess(packages: list[Package], effort=None):
                 items.append(_item(pkg.name, t.name, t.name, t.kind if t.kind in WEIGHTS else "other", "; ".join(extra)))
         for _a, _b, expr in pkg.constraint_expressions:
             items.append(_item(pkg.name, "(control flow)", " ".join(expr.split())[:70], "constraint_expression"))
+
+    if procedures:
+        _size_procedure_calls(items, proc_calls, procedures)
 
     # ---- package dependencies and migration waves
     written = {w.table: w.package for w in writers}

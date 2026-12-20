@@ -289,6 +289,7 @@ class Generator:
             if c.kind == "merge_join":
                 jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
                 notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
+                rank[0] = 2  # the join condition is a TODO, so the model cannot be right as generated
                 other = ups[1] if len(ups) > 1 else prev
                 return add(key, c.name, f"select a.*, b.*\nfrom {prev} as a\n{jt} join {other} as b\n    on 1 = 1 /* TODO join keys */", None)
             if c.kind == "scd":
