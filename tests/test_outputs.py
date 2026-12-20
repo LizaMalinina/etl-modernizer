@@ -208,3 +208,16 @@ def test_a_conversion_keeps_the_length_and_precision_the_package_states(target, 
     sql = "\n".join(body for _name, body in model["ctes"])
     assert f"cast(City as {text}) as CityText" in sql and f"cast(Amount as {number}) as Price" in sql
     assert "cast(Amount as DECIMAL(18, 4)) as Bare" in sql  # no precision stated: the default shape, as before
+
+
+def test_the_project_can_be_rendered_without_a_disk(packages, tmp_path):
+    gen = Generator(packages, assess(packages), "duckdb").run()
+    files = gen.render()
+    assert {"dbt_project.yml", "MIGRATION_NOTES.md", "models/staging/_sources.yml"} <= set(files)
+    assert sum(path.endswith(".sql") and path.startswith("models/") for path in files) == len(gen.models) + len(gen.staging)
+    model = next(m for m in gen.models if m["name"] == "fct_gl_balance")
+    assert files["models/marts/fct_gl_balance.sql"] == gen.render_model(model) and "-- Status: " in gen.render_model(model)
+    assert files == gen.render()  # rendering changes nothing
+    gen.write(tmp_path)
+    on_disk = {p.relative_to(tmp_path).as_posix(): p.read_bytes().decode("utf-8") for p in tmp_path.rglob("*") if p.is_file()}
+    assert {path: text.replace("\r\n", "\n") for path, text in on_disk.items()} == files  # write adds nothing and leaves nothing out
