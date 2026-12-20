@@ -147,7 +147,8 @@ def test_live_scan_against_local_tls_server(tmp_path, monkeypatch):
     threading.Thread(target=serve, daemon=True).start()
     row = crypto.scan_endpoint({"name": "local", "host": "127.0.0.1", "port": port, "confidential_years": 12})
     assert row["protocol"] == "TLSv1.3" and row["certificate"].startswith("ECDSA-secp256r1")
-    assert row["exposure"] in ("classical-key-exchange", "unknown") and "quantum-vulnerable" in row["findings"]
+    # OpenSSL 3.5+ negotiates a hybrid post-quantum group by default, older builds a classical one
+    assert row["exposure"] in ("classical-key-exchange", "unknown", "pq-hybrid") and "quantum-vulnerable" in row["findings"]
     files = crypto.scan_files(tmp_path)
     assert files and files[0]["exposure"] == "classical-signature"
 

@@ -6,7 +6,7 @@ import pytest
 
 from modernizer.assess import WEIGHTS, assess
 from modernizer.dbtgen import Generator
-from modernizer.dtsx import DTS, parse_folder, parse_package
+from modernizer.dtsx import DTS, lookup_no_match, parse_folder, parse_package
 
 REAL = Path(__file__).resolve().parent / "fixtures" / "real"
 FILES = sorted(REAL.rglob("*.dtsx"))
@@ -95,7 +95,8 @@ def test_format_6_package_with_event_handlers():
 
 def test_lookup_no_match_output_is_not_a_plain_left_join(tmp_path):
     pkg, r = one("CascadingLookup.dtsx")
-    assert any(c.kind == "lookup" and c.props.get("NoMatchBehavior") == "1" for c in components(pkg))
+    modes = sorted(lookup_no_match(c) for c in components(pkg) if c.kind == "lookup")
+    assert modes == ["ignore", "redirect"]  # Person Lookup redirects, Company Lookup keeps unmatched rows
     g = Generator([pkg], r, "duckdb").run()
     g.write(tmp_path)
     sql = "".join(p.read_text(encoding="utf-8") for p in tmp_path.rglob("*.sql"))

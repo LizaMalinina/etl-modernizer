@@ -1,0 +1,155 @@
+"""Reconciliation queries: does the new dbt model hold the same data as the old table?
+
+For every generated model there is a pair of queries with the same result shape,
+one row per check: (check_name, check_value).
+
+  old side   plain T-SQL against the table the SSIS package loaded
+  new side   a dbt analysis against the model, in the target dialect
+
+Checks: row count, and per column a "checksum" made of aggregates that give the
+same answer on any engine: non-null count, and by type a sum (numbers), distinct
+count and total length (text) or first and last day (dates). A hash is not used
+on purpose: hash functions and the text form of numbers and dates differ between
+SQL Server and the target, so equal data would give different hashes.
+"""
+from __future__ import annotations
+
+import csv
+import re
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+import sqlglot
+from sqlglot import exp
+
+NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
+TEXT = {"str", "wstr"}
+DATE = {"dbDate", "dbTimeStamp", "dbTimeStamp2", "date", "dbTimeStampOffset"}
+
+
+def type_class(dtype):
+    return "numeric" if dtype in NUMERIC else "text" if dtype in TEXT else "date" if dtype in DATE else "other"
+
+
+def _tsql_ident(name):
+    return "[" + name.replace("]", "]]") + "]"
+
+
+def _checks(column, cls):
+    """[(check suffix, T-SQL expression, portable expression with {c} for the column)] for one column."""
+    out = [("non_null", "count({c})", "count({c})")]
+    if cls == "numeric":
+        out.append(("sum", "sum(cast({c} as decimal(38, 4)))", "sum(cast({c} as decimal(38, 4)))"))
+    elif cls == "text":
+        out.append(("distinct", "count(distinct {c})", "count(distinct {c})"))
+        # LEN ignores trailing spaces in T-SQL, so count them explicitly on that side
+        out.append(("total_length", "sum(cast(len(replace({c}, ' ', '_')) as bigint))", "sum(cast(length({c}) as bigint))"))
+    elif cls == "date":
+        out.append(("first_day", "min(cast({c} as date))", "min(cast({c} as date))"))
+        out.append(("last_day", "max(cast({c} as date))", "max(cast({c} as date))"))
+    return [(f"{column}.{suffix}", old, new) for suffix, old, new in out]
+
+
+def old_query(table, columns):
+    """T-SQL for the old table. table: catalog.schema.table; columns: [(name, dtype)]."""
+    cat, schema, name = table.split(".", 2)
+    src = ".".join(_tsql_ident(p) for p in (cat, schema, name)) if cat != "unknown" else ".".join(_tsql_ident(p) for p in (schema, name))
+    parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {src}"]
+    for col, dtype in columns:
+        for check, old, _new in _checks(col, type_class(dtype)):
+            value = old.format(c=_tsql_ident(col))
+            value = f"convert(varchar(10), {value}, 23)" if check.endswith(("first_day", "last_day")) else f"cast({value} as varchar(60))"
+            parts.append(f"select '{check.replace(chr(39), chr(39) * 2)}', {value} from {src}")
+    return "\nunion all\n".join(parts) + "\norder by 1;\n"
+
+
+def new_query(model, columns, dialect):
+    """dbt analysis for the new model in the target dialect."""
+    ref = "zzrefmodelzz"
+    parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {ref}"]
+    for col, dtype in columns:
+        ident = exp.to_identifier(col, quoted=not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col)).sql(dialect="postgres")
+        for check, _old, new in _checks(col, type_class(dtype)):
+            literal = check.replace("'", "''")
+            parts.append(f"select '{literal}', cast({new.format(c=ident)} as varchar(60)) from {ref}")
+    sql = "\nunion all\n".join(sqlglot.transpile(p, read="postgres", write=dialect)[0] for p in parts) + "\norder by 1\n"
+    return sql.replace(ref, "{{ ref('%s') }}" % model)
+
+
+def model_columns(m):
+    """[(column, dtype)] to compare for a generated model, and how reliable that list is."""
+    if m.get("final_cols"):
+        return [(ext, m.get("col_types", {}).get(ext, "")) for _pipe, ext in m["final_cols"]], "from the destination's column mapping"
+    if m.get("cols"):
+        return [(c, "") for c in m["cols"]], "from the select list; types unknown, so only non-null counts are compared"
+    return [], "column list unknown: only the row count is compared"
+
+
+def write(gen, project_dir, out_dir):
+    """Write the query pairs and return one summary row per model."""
+    project_dir, out_dir = Path(project_dir), Path(out_dir)
+    (project_dir / "analyses" / "reconciliation").mkdir(parents=True, exist_ok=True)
+    (out_dir / "old").mkdir(parents=True, exist_ok=True)
+    rows = []
+    for m in gen.models:
+        cols, basis = model_columns(m)
+        head = f"-- Reconciliation for {m['name']} against {m['table']} (columns {basis}).\n"
+        (out_dir / "old" / f"{m['name']}.sql").write_text(
+            head + "-- Run on the old SQL Server and save the result as old/" + m["name"] + ".csv.\n" + old_query(m["table"], cols), encoding="utf-8")
+        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").write_text(
+            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m["name"] + ".csv.\n"
+            + new_query(m["name"], cols, gen.dialect), encoding="utf-8")
+        caveats = []
+        if m["rank"] == 2:
+            caveats.append("model needs manual work: expect differences until its TODOs are resolved")
+        if m.get("gap_cols"):
+            caveats.append("has generated key columns that will not match old identity values")
+        if m["config"].get("materialized") == "incremental":
+            caveats.append("incremental: compare after a full refresh, or restrict both sides to the same load window")
+        rows.append({"model": m["name"], "old_table": m["table"], "columns": len(cols), "basis": basis, "caveats": "; ".join(caveats)})
+    with open(out_dir / "models.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["model", "old_table", "columns", "basis", "caveats"], lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    (out_dir / "RUNBOOK.md").write_text(runbook(), encoding="utf-8")
+    return rows
+
+
+def runbook():
+    """The cutover runbook shipped with the package (docs/reconciliation-runbook.md in the repository)."""
+    return (Path(__file__).parent / "reconciliation-runbook.md").read_text(encoding="utf-8")
+
+
+def _norm(value):
+    v = (value or "").strip()
+    if v.upper() in ("", "NULL", "NONE"):
+        return None
+    try:
+        return Decimal(v)
+    except InvalidOperation:
+        return v
+
+
+def read_result(path):
+    """{check_name: value} from a CSV with the two result columns (header optional)."""
+    out = {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.reader(f):
+            if len(row) >= 2 and row[0].strip().lower() != "check_name":
+                out[row[0].strip()] = row[1]
+    return out
+
+
+def diff(old, new, tolerance=Decimal("0")):
+    """Compare two {check: value} results. Returns [(check, old, new)] for every difference."""
+    out = []
+    for check in sorted(set(old) | set(new)):
+        a, b = _norm(old.get(check)), _norm(new.get(check))
+        if check not in old or check not in new:
+            out.append((check, old.get(check, "<missing>"), new.get(check, "<missing>")))
+        elif isinstance(a, Decimal) and isinstance(b, Decimal):
+            if abs(a - b) > tolerance:
+                out.append((check, old[check], new[check]))
+        elif a != b:
+            out.append((check, old[check], new[check]))
+    return out

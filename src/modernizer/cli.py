@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from . import crypto
+from . import crypto, reconcile
 from .assess import assess, mermaid
 from .dbtgen import Generator
 from .dtsx import parse_folder
@@ -29,6 +29,7 @@ def cmd_assess(a):
     shutil.rmtree(proj, ignore_errors=True)
     gen = Generator(packages, result, a.target).run()
     gen.write(proj)
+    recon = reconcile.write(gen, proj, out / "reconciliation")
     lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text()) if a.data_lifetime else {}
     endpoints = (yaml.safe_load(Path(a.endpoints).read_text()) or {}).get("endpoints", []) if a.endpoints else []
     rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
@@ -44,6 +45,7 @@ def cmd_assess(a):
     print(f"converted: {t['pct_auto']}% automatic, {t['pct_review']}% needs review, {t['pct_manual']}% manual, {t['pct_outside_dbt']}% outside dbt")
     print(f"estimated effort: {t['hours_low']}-{t['hours_high']} hours ({t['days_low']}-{t['days_high']} days); manual baseline {t['manual_baseline_hours']} hours")
     print(f"{len(gen.models)} draft models in {proj}")
+    print(f"reconciliation: {len(recon)} query pairs and a runbook in {out / 'reconciliation'}")
     print(f"crypto inventory: {len(rows)} entries, " + ", ".join(f"{p}: {sum(1 for r in rows if r['priority'] == p)}" for p in ("P0", "P1", "P2", "P2?", "P3") if any(r['priority'] == p for r in rows)))
     print(f"report: {out / 'report.html'}")
 
@@ -57,6 +59,16 @@ def cmd_crypto(a):
     for r in rows:
         print(f"{r['priority']:4} {r['asset']:22} {r['exposure']:24} {r['findings'][:90]}")
     print(f"wrote {a.out}")
+
+
+def cmd_reconcile_diff(a):
+    from decimal import Decimal
+    diffs = reconcile.diff(reconcile.read_result(a.old), reconcile.read_result(a.new), Decimal(a.tolerance))
+    for check, old, new in diffs:
+        print(f"DIFF {check}: old={old} new={new}")
+    print(f"{len(diffs)} difference(s)")
+    if diffs:
+        raise SystemExit(1)
 
 
 def main(argv=None):
@@ -79,6 +91,11 @@ def main(argv=None):
     c.add_argument("--keys")
     c.add_argument("--out", default="crypto_inventory.csv")
     c.set_defaults(func=cmd_crypto)
+    d = sub.add_parser("reconcile-diff", help="compare the saved results of an old-side and a new-side reconciliation query")
+    d.add_argument("old", help="CSV with check_name, check_value from the old table")
+    d.add_argument("new", help="CSV with check_name, check_value from the new model")
+    d.add_argument("--tolerance", default="0", help="allowed absolute difference for numeric checks")
+    d.set_defaults(func=cmd_reconcile_diff)
     a = ap.parse_args(argv)
     a.func(a)
 

@@ -11,6 +11,7 @@ import yaml
 from sqlglot import exp
 
 from . import sqlx
+from .dtsx import lookup_no_match
 from .assess import catalog_of, comp_tables, component_key, WEIGHTS
 
 AGG = {"1": "count({c})", "2": "count(*)", "3": "count(distinct {c})", "4": "sum({c})", "5": "avg({c})", "6": "min({c})", "7": "max({c})"}
@@ -108,7 +109,8 @@ class Generator:
 
         def build(ref, out=None):
             c = df.components[ref]
-            redirect = c.kind == "lookup" and str(c.props.get("NoMatchBehavior", "0")) == "1"
+            no_match = lookup_no_match(c) if c.kind == "lookup" else ""
+            redirect = no_match == "redirect"
             key = (ref, out if c.kind == "split" or redirect else None)
             if key in names:
                 return names[key]
@@ -209,12 +211,18 @@ class Generator:
                     where = f"\nwhere r.{self.q(joins[0][1])} is null" if joins else "\nwhere 1 = 0 /* TODO no-match rows need the join keys */"
                     return add(key, f"{c.name} no match", f"select\n    p.*\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}{where}", pcols)
                 sel = "".join(f",\n    r.{self.q(b)} as {self.q(a)}" for a, b in copies)
-                if redirect:
-                    # unmatched rows are redirected, so only matched rows continue on this path
+                if no_match in ("redirect", "error_output"):
+                    # unmatched rows leave through another output, so only matched rows continue on this path
+                    if no_match == "error_output":
+                        notes.append(f"lookup '{c.name}' sent unmatched rows to its error output: they are dropped here; add a test if they matter")
                     sql = f"select\n    p.*{sel}\nfrom {prev} as p\ninner join {ref_sql} as r\n    on {on}"
                 else:
+                    # "ignore": unmatched rows continue with NULLs (warn). "fail": every row had to match (error).
                     if len(rt) == 1 and rt[0] in self.by_table and len(joins) == 1:
-                        tests.append((joins[0][0], {"relationships": {"arguments": {"to": "ref('%s')" % self.by_table[rt[0]].model, "field": joins[0][1]}, "config": {"severity": "warn"}}}))
+                        rel = {"arguments": {"to": "ref('%s')" % self.by_table[rt[0]].model, "field": joins[0][1]}}
+                        if no_match == "ignore":
+                            rel["config"] = {"severity": "warn"}
+                        tests.append((joins[0][0], {"relationships": rel}))
                     sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
                 return add(key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
             if c.kind == "split":
@@ -293,6 +301,16 @@ class Generator:
                     continue
                 ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
                 m.update(ctes=ctes, last=last, cols=cols, notes=notes, tests=tests, rank=rank, extras=extras)
+                dest = task.dataflow.components[w.comp_ref]
+                if dest.col_map:
+                    # the model exposes the old table's column names, in the destination's mapping order
+                    to_table = {p: e for p, e, _dt in dest.col_map}
+                    m["final_cols"] = [(p, e) for p, e, _dt in dest.col_map]
+                    m["col_types"] = {e: dt for _p, e, dt in dest.col_map}
+                    m["cols"] = [e for _p, e, _dt in dest.col_map]
+                    m["tests"] = [(to_table.get(col, col), t) for col, t in tests if col in to_table or not dest.col_map]
+                    if "scd" in extras:
+                        extras["scd"] = {k: [to_table.get(c, c) for c in v] for k, v in extras["scd"].items()}
                 if "scd" in extras and extras["scd"]["key"]:
                     m["key"] = extras["scd"]["key"]
                     self.snapshots.append((w.model, extras["scd"]))
@@ -413,7 +431,11 @@ class Generator:
                     f"-- Replaces the load of {m['table']}.", f"-- Status: {STATUS[m['rank']]}"]
             head += [f"-- TODO {n}" for n in m["notes"]]
             body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m["ctes"])
-            final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
+            if m.get("final_cols"):
+                sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m["final_cols"]]
+                final = "select\n" + ind(",\n".join(sel + m["gap_cols"]))
+            else:
+                final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
             (folder / f"{m['name']}.sql").write_text("{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n")
             cols = defaultdict(list)
             for col, t in m["tests"]:

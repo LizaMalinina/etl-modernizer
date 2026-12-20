@@ -63,13 +63,19 @@ def comp(df, name, cls, p=None, conn=None, incols=None, outputs=None, user_type=
         cols = "".join(
             f'<outputColumn refId={qa(f"{ref}.Outputs[{oname}].Columns[{c}]")} name="{c}" dataType="{dt}"><properties>{props(cp)}</properties></outputColumn>'
             for c, dt, cp in ocols)
-        outs.append(f'<output refId={qa(f"{ref}.Outputs[{oname}]")} name="{oname}"><properties>{props(oprops)}</properties><outputColumns>{cols}</outputColumns></output>')
+        disp = ' errorRowDisposition="IgnoreFailure"' if cls == "Microsoft.Lookup" else ""
+        outs.append(f'<output refId={qa(f"{ref}.Outputs[{oname}]")} name="{oname}"{disp}><properties>{props(oprops)}</properties><outputColumns>{cols}</outputColumns></output>')
     x.append(f"<outputs>{''.join(outs)}</outputs></component>")
     return "\n            ".join(x)
 
 
 def path(df, a, b, out="Output"):
-    return f'<path refId={qa(f"Package\\{df}.Paths[{a} to {b}]")} name="{out}" startId={qa(f"Package\\{df}\\{a}.Outputs[{out}]")} endId={qa(f"Package\\{df}\\{b}.Inputs[Input]")} />'
+    # built in steps: a backslash inside an f-string expression needs Python 3.12
+    base = "Package\\" + df
+    ref = qa(f"{base}.Paths[{a} to {b}]")
+    start = qa(f"{base}\\{a}.Outputs[{out}]")
+    end = qa(f"{base}\\{b}.Inputs[Input]")
+    return f'<path refId={ref} name="{out}" startId={start} endId={end} />'
 
 
 def dataflow(name, comps, paths, prefix="Package"):
@@ -154,7 +160,7 @@ def main():
             comp(df3, "Derive names", "Microsoft.DerivedColumn", incols=[("FirstName", {}), ("LastName", {}), ("Status", {})], outputs=[("Output", {}, [
                 ("FullName", "wstr", {"FriendlyExpression": 'TRIM(FirstName) + " " + TRIM(LastName)'}),
                 ("IsActive", "i4", {"FriendlyExpression": 'Status == "A" ? 1 : 0'})])]),
-            comp(df3, "Lookup country", "Microsoft.Lookup", {"SqlCommand": "SELECT CountryCode, CountryName, Region FROM ref.Country", "NoMatchBehavior": 1}, "DWH",
+            comp(df3, "Lookup country", "Microsoft.Lookup", {"SqlCommand": "SELECT CountryCode, CountryName, Region FROM ref.Country", "NoMatchBehavior": 0}, "DWH",
                  incols=[("CountryCode", {"JoinToReferenceColumn": "CountryCode"})],
                  outputs=[("Output", {}, [("CountryName", "wstr", {"CopyFromReferenceColumn": "CountryName"}), ("Region", "wstr", {"CopyFromReferenceColumn": "Region"})])]),
             comp(df3, "SCD DimCustomer", "Microsoft.SCD", {"SqlCommand": "SELECT * FROM [dw].[DimCustomer]"}, "DWH", incols=[
@@ -201,10 +207,10 @@ def main():
                  "       ISNULL(h.CurrencyCode, 'EUR') AS CurrencyCode\nFROM dbo.OrderHeader h\n"
                  "INNER JOIN dbo.OrderLine l ON l.OrderID = h.OrderID\nWHERE h.OrderDate >= DATEADD(day, -7, GETDATE())"}, "SRC_ERP",
                  outputs=[("Output", {}, cols("OrderID", "LineNumber", "OrderDate", "CustomerID", "ProductCode", "Qty", "UnitPrice", "DiscountPct", "CurrencyCode"))]),
-            comp(f1, "Lookup customer key", "Microsoft.Lookup", {"SqlCommand": "SELECT CustomerKey, CustomerID FROM dw.DimCustomer WHERE IsCurrent = 1", "NoMatchBehavior": 1}, "DWH",
+            comp(f1, "Lookup customer key", "Microsoft.Lookup", {"SqlCommand": "SELECT CustomerKey, CustomerID FROM dw.DimCustomer WHERE IsCurrent = 1", "NoMatchBehavior": 0}, "DWH",
                  incols=[("CustomerID", {"JoinToReferenceColumn": "CustomerID"})],
                  outputs=[("Output", {}, [("CustomerKey", "i4", {"CopyFromReferenceColumn": "CustomerKey"})])]),
-            comp(f1, "Lookup product key", "Microsoft.Lookup", {"SqlCommand": "SELECT ProductKey, ProductCode FROM dw.DimProduct", "NoMatchBehavior": 1}, "DWH",
+            comp(f1, "Lookup product key", "Microsoft.Lookup", {"SqlCommand": "SELECT ProductKey, ProductCode FROM dw.DimProduct", "NoMatchBehavior": 0}, "DWH",
                  incols=[("ProductCode", {"JoinToReferenceColumn": "ProductCode"})],
                  outputs=[("Output", {}, [("ProductKey", "i4", {"CopyFromReferenceColumn": "ProductKey"})])]),
             comp(f1, "Amounts", "Microsoft.DerivedColumn", incols=[("Qty", {}), ("UnitPrice", {}), ("DiscountPct", {}), ("OrderDate", {})], outputs=[("Output", {}, [

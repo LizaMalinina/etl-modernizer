@@ -118,6 +118,7 @@ class Output:
     name: str
     props: dict
     columns: list  # [(name, dtype, props)]
+    disposition: str = ""  # errorRowDisposition: FailComponent | IgnoreFailure | RedirectRow
 
 
 @dataclass
@@ -131,6 +132,7 @@ class Component:
     in_cols: list  # [(name, props)]
     outputs: list  # [Output]
     user_type: str = ""  # UserComponentTypeName of a managed component
+    col_map: list = field(default_factory=list)  # destinations: [(pipeline column, table column, dtype)]
     dynamic: str = ""  # why the table or query is only known at run time, if so
 
 
@@ -204,6 +206,20 @@ def component_kind(cls, user_type="", contact=""):
     return "unknown"
 
 
+def lookup_no_match(comp):
+    """What a lookup does with a row that finds no reference row.
+
+    redirect      sent to the no-match output (NoMatchBehavior = 1)
+    ignore        continues on the match output with NULLs (error disposition IgnoreFailure)
+    error_output  sent to the error output (RedirectRow)
+    fail          the component fails (default)
+    """
+    if str(comp.props.get("NoMatchBehavior", "0")) == "1":
+        return "redirect"
+    disposition = next((o.disposition for o in comp.outputs if "no match" not in (o.name or "").lower() and o.disposition), "")
+    return {"IgnoreFailure": "ignore", "RedirectRow": "error_output"}.get(disposition, "fail")
+
+
 def task_kind(etype):
     """Normalised kind of a control flow executable."""
     if etype in TASK_KINDS:
@@ -234,8 +250,14 @@ def _component(el):
         if o.get("isErrorOut") == "true":
             continue
         cols = [(oc.get("name"), oc.get("dataType", ""), _props(oc)) for oc in o.findall("outputColumns/outputColumn")]
-        outputs.append(Output(o.get("name"), _props(o), cols))
-    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0])
+        outputs.append(Output(o.get("name"), _props(o), cols, o.get("errorRowDisposition", "")))
+    ext = {x.get("refId"): (x.get("name"), x.get("dataType", "")) for x in el.findall("inputs/input/externalMetadataColumns/externalMetadataColumn")}
+    col_map = []
+    for ic in el.findall("inputs/input/inputColumns/inputColumn"):
+        target = ext.get(ic.get("externalMetadataColumnId"))
+        if target:
+            col_map.append((ic.get("cachedName") or ic.get("name") or "", target[0], target[1]))
+    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map)
 
 
 def _dataflow(pipeline):
