@@ -133,6 +133,8 @@ class Component:
     outputs: list  # [Output]
     user_type: str = ""  # UserComponentTypeName of a managed component
     col_map: list = field(default_factory=list)  # destinations: [(pipeline column, table column, dtype)]
+    in_types: dict = field(default_factory=dict)  # input column name -> SSIS data type, when the package records it
+    inputs: dict = field(default_factory=dict)  # input name -> [(column name, props)], for components with several inputs
     dynamic: str = ""  # why the table or query is only known at run time, if so
 
 
@@ -140,6 +142,7 @@ class Component:
 class DataFlow:
     components: dict = field(default_factory=dict)  # ref -> Component
     edges: list = field(default_factory=list)  # (from_ref, output_name, to_ref)
+    edge_inputs: dict = field(default_factory=dict)  # (from_ref, output_name, to_ref) -> name of the input it arrives on
 
     def upstream(self, ref):
         return [(a, o) for a, o, b in self.edges if b == ref]
@@ -257,7 +260,10 @@ def _component(el):
         target = ext.get(ic.get("externalMetadataColumnId"))
         if target:
             col_map.append((ic.get("cachedName") or ic.get("name") or "", target[0], target[1]))
-    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map)
+    in_types = {ic.get("cachedName") or ic.get("name") or "": ic.get("cachedDataType") for ic in el.findall("inputs/input/inputColumns/inputColumn") if ic.get("cachedDataType")}
+    inputs = {i.get("name"): [(ic.get("cachedName") or ic.get("name") or "", _props(ic)) for ic in i.findall("inputColumns/inputColumn")] for i in el.findall("inputs/input")}
+    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
+                     in_types=in_types, inputs=inputs)
 
 
 def _dataflow(pipeline):
@@ -270,6 +276,7 @@ def _dataflow(pipeline):
         m2 = re.match(r"(.+)\.Inputs\[(.+)\]$", p.get("endId", ""))
         if m1 and m2:
             df.edges.append((m1.group(1), m1.group(2), m2.group(1)))
+            df.edge_inputs[(m1.group(1), m1.group(2), m2.group(1))] = m2.group(2)
     return df
 
 

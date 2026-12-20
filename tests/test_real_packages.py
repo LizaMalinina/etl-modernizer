@@ -156,6 +156,16 @@ def test_azure_blob_components_are_file_endpoints():
     assert any(i["mode"] == "ingest" for i in r["items"])
 
 
+def test_an_export_is_a_model_and_not_a_reject_test():
+    """Rows copied to blob storage are an export; only reject files become warn-level tests."""
+    pkg, r = one("CopyFiles.dtsx")
+    assert any(i["kind"] == "file_export" for i in r["items"]) and not any(i["kind"] == "file_destination" for i in r["items"])
+    g = Generator([pkg], r, "duckdb").run()
+    assert not g.tests
+    export = [m for m in g.models if m["table"].startswith("files.export.")]
+    assert len(export) == 1 and export[0]["rank"] >= 1 and any("schedule the export" in n for n in export[0]["notes"])
+
+
 def test_unreadable_files_are_scored_not_skipped(tmp_path):
     (tmp_path / "broken.dtsx").write_text("<not-closed", encoding="utf-8")
     (tmp_path / "old.dtsx").write_text(

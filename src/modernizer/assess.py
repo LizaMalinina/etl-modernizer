@@ -17,7 +17,8 @@ WEIGHTS = {
     "source_query": (2, "auto", ""),
     "file_source": (2, "ingest", "file must be landed in a table by an ingestion step"),
     "destination": (1, "auto", ""),
-    "file_destination": (1, "review", "file export: replace with a test or an export job"),
+    "file_destination": (1, "review", "reject file: becomes a warn-level test"),
+    "file_export": (2, "review", "rows exported to a file or blob: the model is generated; schedule the export itself outside dbt"),
     "lookup": (2, "auto", "becomes a left join plus a relationships test"),
     "derived": (1.5, "review", "expressions translated; check each one"),
     "split": (2, "review", "becomes a where clause; rejected rows should become a test"),
@@ -126,6 +127,23 @@ def dest_table(pkg, comp):
     return f"{cat}.{sqlx.norm_table(raw)}" if raw else None
 
 
+REJECT_WORDS = re.compile(r"reject|error|invalid|bad|fail|no.?match|unmatched|quarantine|exception", re.I)
+
+
+def is_reject_path(df, comp):
+    """Is this file destination a reject file rather than an export?
+
+    Yes when its own name, its connection or the output that feeds it says so,
+    or when it is fed by a lookup's no-match output. Everything else is an export.
+    """
+    if REJECT_WORDS.search(f"{comp.name} {comp.connection or ''}"):
+        return True
+    for a, o in df.upstream(comp.ref):
+        if REJECT_WORDS.search(o or "") or (df.components[a].kind == "lookup" and "no match" in (o or "").lower()):
+            return True
+    return False
+
+
 def upstream_components(df, ref, seen=None):
     seen = seen if seen is not None else []
     for a, _o in df.upstream(ref):
@@ -196,6 +214,8 @@ def assess(packages: list[Package], effort=None):
                                        "set by expression at run time: " + ", ".join(sorted(t.prop_expressions))))
                 for c in df.components.values():
                     key = component_key(c)
+                    if c.kind == "file_destination" and not is_reject_path(df, c):
+                        key = "file_export"
                     extra = [f"runs in the {t.event} event handler"] if t.event else []
                     if c.kind == "script_component":
                         n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
@@ -231,6 +251,10 @@ def assess(packages: list[Package], effort=None):
                     elif c.kind == "file_destination":
                         dst = f"files.export.{sqlx.snake(c.connection or c.name)}"
                         edges += [{"src": s, "dst": dst, "package": pkg.name, "via": t.name} for s in srcs]
+                        if not is_reject_path(df, c):  # a real export: the rows it wrote become a model
+                            w = Writer(pkg.name, t.name, "dataflow", dst, comp_ref=c.ref, sources=srcs, task_obj=t)
+                            w.model, w.folder = model_name(dst, taken)
+                            writers.append(w)
             elif t.kind == "sql":
                 cat = catalog_of(pkg.connections.get(t.connection))
                 notes = "; ".join(_task_extra(t))

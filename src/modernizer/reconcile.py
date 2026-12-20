@@ -92,6 +92,10 @@ def write(gen, project_dir, out_dir):
     (out_dir / "old").mkdir(parents=True, exist_ok=True)
     rows = []
     for m in gen.models:
+        if m["table"].startswith("files."):  # the old side is a file, not a table that can be queried
+            rows.append({"model": m["name"], "old_table": m["table"], "columns": 0, "basis": "exported file",
+                         "caveats": "no query pair: compare the exported file with the model by hand"})
+            continue
         cols, basis = model_columns(m)
         head = f"-- Reconciliation for {m['name']} against {m['table']} (columns {basis}).\n"
         (out_dir / "old" / f"{m['name']}.sql").write_text(

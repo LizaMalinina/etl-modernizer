@@ -12,7 +12,7 @@ from sqlglot import exp
 
 from . import sqlx
 from .dtsx import lookup_no_match
-from .assess import catalog_of, comp_tables, component_key, WEIGHTS
+from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
 
 AGG = {"1": "count({c})", "2": "count(*)", "3": "count(distinct {c})", "4": "sum({c})", "5": "avg({c})", "6": "min({c})", "7": "max({c})"}
 DTYPES = {"i1": "smallint", "i2": "smallint", "i4": "int", "i8": "bigint", "r4": "float", "r8": "float", "numeric": "numeric(18,4)",
@@ -150,8 +150,10 @@ class Generator:
                 cols = [x[0] for o in c.outputs for x in o.columns] or None
                 return add(key, c.name, f"select *\nfrom {self.resolve(tid, me)}", cols)
             if prev is None:
-                notes.append(f"'{c.name}' has no upstream path that could be followed")
-                return add(key, c.name, "select 1 as todo_missing_input", None)
+                notes.append(f"'{c.name}' has no input in the package: connect it to a source")
+                rank[0] = 2
+                expected = [(nm, c.in_types.get(nm, "")) for nm, _p in c.in_cols]
+                return add(key, c.name, self.placeholder(expected, f"'{c.name}' has no input in the package"), [nm for nm, _dt in expected] or None)
             if c.kind in ("sort", "multicast", "rowcount"):
                 names[key] = prev
                 return prev
@@ -202,6 +204,12 @@ class Generator:
                     notes.append(f"lookup '{c.name}': reference table not found in the package")
                     rank[0] = 2
                     ref_sql = "(\n" + ind(self.placeholder([(b, "") for _a, b in joins + copies], f"reference rows of lookup '{c.name}'")) + "\n)"
+                if "{{ this }}" in ref_sql:
+                    # the flow looks up its own target ("only new rows"): the target is empty on the first run
+                    ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
+                    empty = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], "first run: the target does not exist yet")) + "\n)"
+                    ref_sql = "{% if is_incremental() %}" + ref_sql + "{% else %}" + empty + "{% endif %}"
+                    extras["self_ref"] = c.name
                 if not joins:
                     notes.append(f"lookup '{c.name}': join columns not found in the package")
                     rank[0] = 2
@@ -261,7 +269,23 @@ class Generator:
                         new.append(name)
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "union":
-                return add(key, c.name, "\nunion all\n".join(f"select * from {u}" for u in ups), pcols)
+                # Union All maps each input's columns to its output columns by name; unmapped ones are NULL
+                out_cols = [(nm, dt) for o in c.outputs for nm, dt, _p in o.columns]
+                branches, mapped_all = [], bool(out_cols)
+                for (a, o), u in zip(df.upstream(ref), ups):
+                    mapping = {}
+                    for nm, p in c.inputs.get(df.edge_inputs.get((a, o, ref)), []):
+                        hit = re.search(r"Columns\[(.+?)\]\}?$", p.get("OutputColumnLineageID", ""))
+                        if hit:
+                            mapping[hit.group(1)] = nm
+                    if out_cols and mapping:
+                        sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
+                               else f"cast(null as {DTYPES.get(dt, 'varchar')}) as {self.q(nm)}" for nm, dt in out_cols]
+                        branches.append("select\n" + ind(",\n".join(sel)) + f"\nfrom {u}")
+                    else:
+                        mapped_all = False
+                        branches.append(f"select * from {u}")
+                return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt in out_cols] if mapped_all else pcols)
             if c.kind == "merge_join":
                 jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
                 notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
@@ -279,10 +303,17 @@ class Generator:
                              f"this model holds current values. Decide whether consumers read the model or the snapshot")
                 names[key] = prev
                 return prev
-            # script component, oledb command, unknown
+            # script component, oledb command, custom or unknown component
             n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
             notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
-            return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect *\nfrom {prev}", pcols)
+            # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
+            have = {x.lower() for x in pcols or []}
+            added = list(dict.fromkeys((nm, dt) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
+            extra = "".join(f",\n    cast(null as {DTYPES.get(dt, 'varchar')}) as {self.q(nm)}" for nm, dt in added)
+            if added:
+                notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt in added)}: emitted as nulls")
+            return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
+                       (pcols + [nm for nm, _dt in added]) if pcols else None)
 
         last = build(end_ref, end_out)
         return ctes, last, cols_of.get(last), notes, tests, rank[0], extras
@@ -301,6 +332,15 @@ class Generator:
                     continue
                 ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
                 m.update(ctes=ctes, last=last, cols=cols, notes=notes, tests=tests, rank=rank, extras=extras)
+                if w.table.startswith("files.export."):
+                    m["rank"] = max(m["rank"], 1)
+                    m["notes"].append(f"SSIS wrote these rows to the file or blob destination '{task.dataflow.components[w.comp_ref].name}': "
+                                      "schedule the export from this model outside dbt")
+                if "self_ref" in extras:
+                    m["config"] = {"materialized": "incremental"}
+                    m["rank"] = 2
+                    m["notes"].append(f"lookup '{extras['self_ref']}' reads this model's own table (insert only new rows): generated as an append-only "
+                                      "incremental model; choose a unique_key and confirm the load semantics")
                 dest = task.dataflow.components[w.comp_ref]
                 if dest.col_map:
                     # the model exposes the old table's column names, in the destination's mapping order
@@ -324,13 +364,63 @@ class Generator:
                 if not t.dataflow:
                     continue
                 for c in t.dataflow.components.values():
-                    if c.kind == "file_destination":
+                    if c.kind == "file_destination" and is_reject_path(t.dataflow, c):
                         for a, o in t.dataflow.upstream(c.ref):
                             name = "assert_no_" + sqlx.snake(f"{t.name} {o}")
                             ctes, last, _c, _n, _t, _r, _e = self.build_flow(pkg, t, a, o, name)
                             self.tests.append((name, pkg.name, t.name, c.name, ctes, last))
+        self._flag_shared_tables()
+        self._break_cycles()
+        self._flag_self_reads()
         self._fill_gaps()
         return self
+
+    def _flag_shared_tables(self):
+        """Several tasks loading one table became several models: say so, a person must combine them."""
+        by_table = defaultdict(list)
+        for m in self.models:
+            by_table[m["table"]].append(m)
+        for table, ms in by_table.items():
+            if len(ms) > 1:
+                names = ", ".join(x["name"] for x in ms)
+                for m in ms:
+                    m["notes"].append(f"{table} is loaded by {len(ms)} tasks, which became models {names}: combine them into one model")
+                    m["rank"] = max(m["rank"], 1)
+
+    def _break_cycles(self):
+        """dbt cannot build models that depend on each other. SSIS can: a package may read a table,
+        stage changes and write the same table back. Inside such a cycle each model reads the other
+        tables as they were before the load (a source), and is marked for manual work."""
+        refs = {m["name"]: set(re.findall(r"\{\{ ref\('([^']+)'\) \}\}", "\n".join(sql for _n, sql in m["ctes"]))) for m in self.models}
+        by_name = {m["name"]: m for m in self.models}
+
+        def reaches(start, goal, seen):
+            for nxt in refs.get(start, ()):
+                if nxt == goal or (nxt not in seen and not seen.add(nxt) and reaches(nxt, goal, seen)):
+                    return True
+            return False
+
+        in_cycle = {n for n in refs if reaches(n, n, set())}
+        for name in sorted(in_cycle):
+            m, cut = by_name[name], []
+            for other in sorted(refs[name] & in_cycle):
+                cat, schema, table = by_name[other]["table"].split(".", 2)
+                sname = f"{sqlx.snake(cat)}_{sqlx.snake(schema)}"
+                self.sources.setdefault(sname, {"database": cat, "schema": schema, "tables": set()})["tables"].add(table)
+                jinja = "{{ source('%s', '%s') }}" % (sname, table)
+                m["ctes"] = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m["ctes"]]
+                cut.append(other)
+            if cut:
+                m["rank"] = 2
+                m["notes"].append(f"circular dependency with {', '.join(cut)} in the SSIS load: this model reads those tables as they were "
+                                  "before the load (as sources); decide the real order or merge the models")
+
+    def _flag_self_reads(self):
+        for m in self.models:
+            body = "\n".join(sql for _n, sql in m["ctes"])
+            if "{{ this }}" in body and "is_incremental()" not in body and m["config"].get("materialized") != "incremental":
+                m["rank"] = 2
+                m["notes"].append("reads its own table outside an incremental model: the build fails until the table exists; make the model incremental")
 
     def _sql_model(self, m, w, cat):
         s = w.stmt
@@ -410,7 +500,8 @@ class Generator:
             "name": "modernized", "version": "0.1.0", "config-version": 2, "profile": "modernized",
             "model-paths": ["models"], "snapshot-paths": ["snapshots"], "test-paths": ["tests"],
             "flags": {"send_anonymous_usage_stats": False},
-            "vars": {k: v for k, v in sorted(self.vars.items())} or {},
+            # vars are not declared here: every use has the default 'null', so the project compiles before they are set
+            "vars": {},
             "models": {"modernized": {"staging": {"+materialized": "view"}, "marts": {"+materialized": "table"}}},
         }))
         srcs = []
@@ -467,6 +558,9 @@ class Generator:
             lines += [f"## {m['name']} ({STATUS[m['rank']]})", "", f"From `{m['package']}` / `{m['task']}`, replaces `{m['table']}`.", ""]
             lines += [f"- {n}" for n in m["notes"]] or ["- no open points"]
             lines.append("")
+        if self.vars:
+            lines += ["## dbt vars to set", "", "SSIS parameters became these vars. Each defaults to null until it is set (`--vars` or `dbt_project.yml`).", ""]
+            lines += [f"- `{v}`" for v in sorted(self.vars)] + [""]
         outside = [i for i in self.result["items"] if i["mode"] in ("manual", "ingest", "orchestration") and not i["kind"].startswith(("script_component", "oledb"))]
         lines += ["## Work that does not become a dbt model", ""]
         lines += [f"- `{i['package']}` / `{i['task']}`: {i['note']}" for i in outside]
