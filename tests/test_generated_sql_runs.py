@@ -4,9 +4,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.slow
 def test_models_from_real_packages_build_on_stand_in_tables(tmp_path):
     out = tmp_path / "result.json"
     subprocess.run([sys.executable, str(ROOT / "tools" / "build_real_projects.py"), str(ROOT / "tests" / "fixtures" / "real"), "--json", str(out)],

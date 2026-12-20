@@ -41,9 +41,8 @@ def test_waves_follow_table_dependencies(estate):
     assert pkg["Load_Finance_GL"]["band"] == "complex"
 
 
-def test_mode_shares_add_up(estate):
+def test_the_estimate_sits_inside_its_range_and_below_a_manual_rewrite(estate):
     t = estate[1]["totals"]
-    assert 98 <= t["pct_auto"] + t["pct_review"] + t["pct_manual"] + t["pct_outside_dbt"] <= 102
     assert t["hours_low"] < t["hours"] < t["hours_high"] < t["manual_baseline_hours"]
 
 

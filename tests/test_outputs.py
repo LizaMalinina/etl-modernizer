@@ -1,0 +1,179 @@
+"""What the tool hands over: effort figures, the HTML report, the lineage picture, the command line, generated SQL."""
+import json
+from pathlib import Path
+
+import pytest
+
+from modernizer import crypto
+from modernizer.assess import assess, lineage_svg
+from modernizer.cli import main
+from modernizer.dbtgen import Generator
+from modernizer.dtsx import Component, Connection, DataFlow, Output, Package, Task, parse_folder
+from modernizer.report import render
+
+SAMPLES = Path(__file__).resolve().parents[1] / "samples" / "ssis"
+MODES = ("auto", "review", "manual", "ingest", "orchestration", "dropped")
+FLAT = {"hours_per_point": {m: 1.0 for m in MODES}, "hours_per_package_fixed": 0, "project_overhead_pct": 0, "range_pct": 50,
+        "manual_baseline_hours_per_point": 2.0, "hours_per_day": 8}
+
+
+@pytest.fixture(scope="module")
+def packages():
+    return parse_folder(SAMPLES)
+
+
+def test_effort_hours_follow_the_rates_and_nothing_else(packages):
+    """With every rate at one hour per point and no extras, the hours are the points."""
+    result = assess(packages, FLAT)
+    totals, points = result["totals"], sum(i["points"] for i in result["items"])
+    assert totals["points"] == round(points, 1)
+    assert totals["hours"] == pytest.approx(points, abs=1)  # per-package hours are rounded to a tenth before they are summed
+    assert totals["hours_low"] == pytest.approx(points * 0.5, abs=1) and totals["hours_high"] == pytest.approx(points * 1.5, abs=1)
+    assert totals["manual_baseline_hours"] == pytest.approx(points * 2, abs=1) and totals["saving_pct"] == 50
+    assert totals["days_low"] == pytest.approx(points * 0.5 / 8, abs=0.2)
+    # doubling one rate adds exactly the points of that mode
+    manual = sum(i["points"] for i in result["items"] if i["mode"] == "manual")
+    doubled = dict(FLAT, hours_per_point=dict(FLAT["hours_per_point"], manual=2.0))
+    assert assess(packages, doubled)["totals"]["hours"] == pytest.approx(points + manual, abs=1)
+    # fixed hours per package come before the overhead percentage
+    loaded = dict(FLAT, hours_per_package_fixed=10, project_overhead_pct=100)
+    assert assess(packages, loaded)["totals"]["hours"] == pytest.approx((points + 10 * len(packages)) * 2, abs=1)
+    assert sum(p["hours"] for p in result["packages"]) == pytest.approx(points, abs=0.5)
+
+
+def test_mode_shares_are_the_shares_of_the_points(packages):
+    result = assess(packages)
+    by_mode = {m: sum(i["points"] for i in result["items"] if i["mode"] == m) for m in MODES}
+    total, t = sum(by_mode.values()), result["totals"]
+    assert {i["mode"] for i in result["items"]} <= set(MODES)  # every item is in exactly one of the six modes
+    assert t["pct_auto"] == round(100 * (by_mode["auto"] + by_mode["dropped"]) / total)
+    assert t["pct_review"] == round(100 * by_mode["review"] / total) and t["pct_manual"] == round(100 * by_mode["manual"] / total)
+    assert t["pct_outside_dbt"] == round(100 * (by_mode["ingest"] + by_mode["orchestration"]) / total)
+
+
+def test_report_shows_every_package_and_model_and_treats_names_as_text(packages):
+    result = assess(packages)
+    gen = Generator(packages, result, "duckdb").run()
+    result["hotspots"][0]["note"] = 'a note with <script>alert(1)</script> & "quotes"'
+    html = render(result, gen, crypto.inventory(packages, {}, [], None), "duckdb", title="Estate <one> & two")
+    assert "{{" not in html and "{%" not in html  # nothing left unrendered
+    assert all(f"<b>{p.name}</b>" in html for p in packages) and all(f"{m['folder']}/{m['name']}" in html for m in gen.models)
+    assert "<title>Estate &lt;one&gt; &amp; two</title>" in html and "<script>" not in html and "&lt;script&gt;" in html
+    assert html.count("<svg") == 1 and "DuckDB with dbt" in html  # the lineage picture is markup, on purpose
+    totals = result["totals"]
+    assert f">{totals['pct_manual']}%<" in html and f"{round(totals['days_low'])}–{round(totals['days_high'])} days" in html
+
+
+def test_lineage_picture_has_a_box_per_table_and_survives_a_cycle():
+    assert lineage_svg([]) == "<p>No table lineage found.</p>"
+    edges = [{"src": "DWH.stg.A", "dst": "DWH.dw.B"}, {"src": "DWH.dw.B", "dst": "Other.dw.C & D"}, {"src": "Other.dw.C & D", "dst": "DWH.dw.B"},
+             {"src": "DWH.dw.B", "dst": "DWH.dw.B"}]
+    svg = lineage_svg(edges)
+    assert svg.startswith("<svg") and svg.count('font-weight="600"') == 3  # one labelled box per table; the self-reference adds none
+    assert ">stg.A<" in svg and ">dw.B<" in svg and ">dw.C &amp; D<" in svg and svg.count("<path") == 3
+    assert lineage_svg(edges) == svg  # the same edges give the same picture
+
+
+def test_assess_command_writes_every_output(tmp_path, capsys):
+    main(["assess", str(SAMPLES), "--out", str(tmp_path), "--target", "duckdb", "--title", "Sample estate"])
+    out = capsys.readouterr().out
+    for name in ("report.html", "assessment.json", "lineage.mmd", "crypto_inventory.csv", "column_lineage.csv",
+                 "dbt_project/dbt_project.yml", "dbt_project/MIGRATION_NOTES.md", "reconciliation/RUNBOOK.md", "reconciliation/models.csv"):
+        assert (tmp_path / name).is_file(), name
+    dump = json.loads((tmp_path / "assessment.json").read_text(encoding="utf-8"))
+    assert {"totals", "packages", "items", "edges", "waves", "hotspots", "effort", "models", "crypto", "column_lineage"} <= set(dump)
+    assert len(dump["packages"]) == 5 and len(dump["models"]) == 10 and "Sample estate" in (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "5 packages" in out and "10 draft models" in out and "estimated effort:" in out
+    assert (tmp_path / "lineage.mmd").read_text(encoding="utf-8").startswith("flowchart LR")
+    with pytest.raises(SystemExit, match="no .dtsx files"):
+        main(["assess", str(tmp_path / "reconciliation"), "--out", str(tmp_path / "x")])
+
+
+def test_crypto_command_writes_the_inventory(tmp_path, capsys):
+    target = tmp_path / "crypto.csv"
+    main(["crypto", "--ssis", str(SAMPLES), "--out", str(target)])
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("priority,asset,") and len(lines) > 4
+    assert any("FTP_Partner" in line and line.startswith("P0") for line in lines)  # a plaintext protocol comes first
+    assert f"wrote {target}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("group, exposure", [
+    ("X25519MLKEM768", "pq-hybrid"), ("x25519", "classical-key-exchange"), ("secp256r1", "classical-key-exchange")])
+def test_key_exchange_group_decides_the_exposure(monkeypatch, group, exposure):
+    """The live scan asks the openssl program for the group; here the answer is given, so the rule itself is tested."""
+    import socket
+    import ssl
+    import threading
+
+    from test_modernizer import _self_signed
+
+    import tempfile
+    cert, key = _self_signed(Path(tempfile.mkdtemp()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(5)
+
+    def serve():
+        for _ in range(3):
+            try:
+                connection, _address = server.accept()
+                with context.wrap_socket(connection, server_side=True) as tls:
+                    tls.recv(1)
+            except Exception:
+                pass
+    threading.Thread(target=serve, daemon=True).start()
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(crypto, "_openssl_group", lambda host, port, timeout: group)
+    row = crypto.scan_endpoint({"name": "local", "host": "127.0.0.1", "port": server.getsockname()[1], "confidential_years": 12})
+    assert row["exposure"] == exposure and row["key_exchange"] == group
+
+
+def flow_component(name, kind, props=None, outs=(), ins=(), col_map=()):
+    return Component(ref=name, name=name, kind=kind, class_id="", props=props or {}, connection="DWH", in_cols=[(n, {}) for n in ins],
+                     outputs=[Output("Out", {}, [(c, "i4", p) for c, p in outs])], col_map=list(col_map))
+
+
+def mart_of(*components, edges):
+    flow = DataFlow(components={c.ref: c for c in components}, edges=edges)
+    packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Flow", "dataflow", "", dataflow=flow)], [])]
+    gen = Generator(packages, assess(packages), "duckdb").run()
+    return next(m for m in gen.models if m["folder"] == "marts")
+
+
+def test_a_merge_join_keeps_its_join_type_and_is_never_called_done():
+    """The join keys are in the upstream sort order, which the generator does not read: the model is manual work."""
+    model = mart_of(
+        flow_component("Orders", "source", {"OpenRowset": "[stg].[Orders]"}, outs=[("OrderID", {}), ("CustomerID", {})]),
+        flow_component("Customers", "source", {"OpenRowset": "[stg].[Customers]"}, outs=[("CustomerID", {}), ("Name", {})]),
+        flow_component("Join", "merge_join", {"JoinType": "1"}, outs=[("OrderID", {}), ("Name", {})]),
+        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactOrders]"}, ins=["OrderID", "Name"], col_map=[("OrderID", "OrderID", "i4"), ("Name", "Name", "wstr")]),
+        edges=[("Orders", "Out", "Join"), ("Customers", "Out", "Join"), ("Join", "Out", "Dest")])
+    sql = "\n".join(body for _name, body in model["ctes"])
+    assert "from orders as a\nleft join customers as b\n    on 1 = 1 /* TODO join keys */" in sql
+    assert model["rank"] == 2 and any("join keys come from the upstream sort order" in note for note in model["notes"])
+
+
+def test_an_aggregate_becomes_a_group_by_with_the_right_functions():
+    aggregate = flow_component("Totals", "aggregate", outs=[
+        ("Region", {"AggregationType": "0", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[Region]}"}),
+        ("Total", {"AggregationType": "4", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[Amount]}"}),
+        ("Orders", {"AggregationType": "1", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[OrderID]}"})])
+    model = mart_of(
+        flow_component("Sales", "source", {"OpenRowset": "[stg].[Sales]"}, outs=[("Region", {}), ("Amount", {}), ("OrderID", {})]),
+        aggregate,
+        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactTotals]"}, ins=["Region", "Total", "Orders"],
+                       col_map=[("Region", "Region", "wstr"), ("Total", "Total", "numeric"), ("Orders", "Orders", "i4")]),
+        edges=[("Sales", "Out", "Totals"), ("Totals", "Out", "Dest")])
+    sql = " ".join(" ".join(body.split()) for _name, body in model["ctes"])
+    assert "select Region, sum(Amount) as Total, count(OrderID) as Orders from sales group by Region" in sql
+
+
+def test_the_sample_estate_aggregate_is_generated(packages):
+    gen = Generator(packages, assess(packages), "duckdb").run()
+    balance = next(m for m in gen.models if m["name"] == "fct_gl_balance")
+    sql = " ".join(" ".join(body.split()) for _name, body in balance["ctes"])
+    assert "sum(Amount) as Amount from apply_allocation_rules group by AccountCode, PeriodKey" in sql

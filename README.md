@@ -308,8 +308,9 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 210 tests, including the real-package fixtures and a dbt build of their SQL
-tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
+pytest -q                  # 222 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q -m "not slow"    # the same without the dbt build: about a quarter of the time
+tools/run_demo.sh          # assess the sample estate, generate for DuckDB, build with dbt
 ```
 
 The demo ends with `PASS=26 WARN=1` (19 models, of which 9 are staging models);
