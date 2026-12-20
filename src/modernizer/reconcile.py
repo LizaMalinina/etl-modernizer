@@ -22,7 +22,7 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 
-from .sqlx import TableId, is_plain_identifier
+from .sqlx import TableId, _tname, is_plain_identifier, table_id
 
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
 TEXT = {"str", "wstr"}
@@ -102,13 +102,49 @@ def new_query(model, columns, dialect, relation=None):
 def class_of_sql_type(sql_type):
     """Check class of a SQL type name such as 'decimal(38,6)', 'varchar' or 'timestamp'."""
     t = (sql_type or "").lower()
-    if re.match(r"(tiny|small|big)?int|integer|decimal|numeric|double|real|float|money", t):
+    if re.match(r"(tiny|small|big)?int|integer|decimal|numeric|double|real|float|(small)?money", t):
         return "numeric"
-    if re.match(r"(n)?(var)?char|text|string", t):
+    if re.match(r"(n)?(var)?char|n?text|string", t):
         return "text"
-    if re.match(r"date|timestamp|datetime", t):
+    if re.match(r"date|timestamp|(small)?datetime", t):
         return "date"
     return ""
+
+
+def classes_from_ddl(path):
+    """Column classes from CREATE TABLE scripts: ({table name: {column in lower case: class}}, batches not parsed).
+
+    path: a .sql file or a folder of them. A table name is schema.table, or
+    catalog.schema.table when the script names the catalog or a USE statement
+    precedes the table. Scripts are split on GO; a batch the parser cannot read
+    is counted, never guessed at.
+    """
+    path = Path(path)
+    files = [path] if path.is_file() else sorted(path.rglob("*.sql"), key=lambda p: p.as_posix())
+    tables, unread = {}, 0
+    for file in files:
+        catalog = ""
+        text = file.read_bytes().decode("utf-8-sig", errors="replace")
+        for batch in re.split(r"(?im)^\s*go\s*;?\s*$", text):
+            if not batch.strip():
+                continue
+            try:
+                statements = [s for s in sqlglot.parse(batch, read="tsql") if s is not None]
+            except Exception:
+                unread += 1
+                continue
+            for statement in statements:
+                if isinstance(statement, exp.Use):
+                    catalog = statement.this.name
+                schema = statement.this if isinstance(statement, exp.Create) else None
+                if not isinstance(schema, exp.Schema) or not isinstance(schema.this, exp.Table) or (statement.args.get("kind") or "").upper() != "TABLE":
+                    continue
+                name = _tname(schema.this)
+                name = f"{catalog}.{name}" if catalog and name.count(".") < 2 else name
+                columns = {c.name.lower(): class_of_sql_type(c.args["kind"].sql("tsql")) for c in schema.expressions
+                           if isinstance(c, exp.ColumnDef) and c.args.get("kind") is not None}
+                tables.setdefault(name, {}).update({c: cls for c, cls in columns.items() if cls})
+    return tables, unread
 
 
 def infer_select_classes(select, catalog, known):
@@ -122,19 +158,34 @@ def infer_select_classes(select, catalog, known):
     sel = select if isinstance(select, exp.Select) else select.find(exp.Select)
     if sel is None:
         return {}
-    tables = {(t.alias or t.name).lower(): f"{catalog}.{t.db or 'dbo'}.{t.name}".lower() for t in sel.find_all(exp.Table) if t.name}
+    tables = {(t.alias or t.name).lower(): table_id(catalog, _tname(t)).lower() for t in sel.find_all(exp.Table) if t.name}
+
+    def class_of(inner):
+        if isinstance(inner, exp.Paren):
+            return class_of(inner.this)
+        if isinstance(inner, (exp.Sum, exp.Count, exp.Avg, exp.Mul, exp.Div)):
+            return "numeric"  # T-SQL multiplies and divides numbers only; + and - also work on dates and strings
+        if isinstance(inner, exp.Literal):
+            return "text" if inner.is_string else "numeric"
+        if isinstance(inner, (exp.Cast, exp.TryCast)):
+            return class_of_sql_type(inner.to.sql())
+        if isinstance(inner, (exp.Upper, exp.Lower, exp.Trim, exp.Concat, exp.Substring, exp.Left, exp.Right)):
+            return "text"
+        if isinstance(inner, (exp.CurrentTimestamp, exp.CurrentDate)):
+            return "date"
+        if isinstance(inner, (exp.Min, exp.Max)):
+            return class_of(inner.this)  # the smallest or largest value has the type of the values
+        if isinstance(inner, exp.Coalesce):
+            found = {class_of(arg) for arg in [inner.this, *inner.expressions]} - {""}
+            return found.pop() if len(found) == 1 else ""  # all the arguments that can be told agree
+        if isinstance(inner, exp.Column):
+            tid = tables.get(inner.table.lower()) if inner.table else (next(iter(tables.values())) if len(tables) == 1 else None)
+            return known.get(tid, {}).get(inner.name.lower(), "")
+        return ""
+
     out = {}
     for e in sel.expressions:
-        inner, cls = e.unalias(), ""
-        if isinstance(inner, (exp.Sum, exp.Count, exp.Avg)):
-            cls = "numeric"
-        elif isinstance(inner, exp.Literal):
-            cls = "text" if inner.is_string else "numeric"
-        elif isinstance(inner, (exp.Cast, exp.TryCast)):
-            cls = class_of_sql_type(inner.to.sql())
-        elif isinstance(inner, exp.Column):
-            tid = tables.get(inner.table.lower()) if inner.table else (next(iter(tables.values())) if len(tables) == 1 else None)
-            cls = known.get(tid, {}).get(inner.name.lower(), "")
+        cls = class_of(e.unalias())
         if cls and e.alias_or_name:
             out[e.alias_or_name] = cls
     return out
@@ -147,8 +198,12 @@ def model_columns(m):
     if m.get("cols"):
         types = m.get("col_types", {})
         typed = sum(1 for c in m["cols"] if types.get(c))
-        basis = (f"from the select list; type known for {typed} of {len(m['cols'])} columns, the others are compared on non-null count only"
-                 if typed else "from the select list; types unknown, so only non-null counts are compared")
+        if typed == len(m["cols"]):
+            basis = f"from the select list; type known for all {typed} columns"
+        elif typed:
+            basis = f"from the select list; type known for {typed} of {len(m['cols'])} columns, the others are compared on non-null count only"
+        else:
+            basis = "from the select list; types unknown, so only non-null counts are compared"
         return [(c, types.get(c, "")) for c in m["cols"]], basis
     return [], "column list unknown: only the row count is compared"
 

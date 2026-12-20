@@ -33,10 +33,12 @@ def ind(s, n=4):
 
 
 class Generator:
-    def __init__(self, packages, result, dialect="fabric"):
+    def __init__(self, packages, result, dialect="fabric", table_classes=None):
+        """table_classes: column classes from the tables' DDL, as reconcile.classes_from_ddl returns them."""
         self.pk = {p.name: p for p in packages}
         self.result = result
         self.dialect = dialect
+        self.table_classes = table_classes or {}
         self.by_table = {}
         for w in result["writers"]:
             self.by_table.setdefault(w.table, w)
@@ -73,7 +75,8 @@ class Generator:
         return "{{ ref('%s') }}" % self.staging_model(sname, db, schema, name)
 
     def known_classes(self):
-        """Check class of every table column whose type a package states: source metadata and destination mappings."""
+        """Check class of every table column whose type is stated: source metadata and destination mappings in the
+        packages, and the tables' DDL when it was given. The DDL wins: it is the table as it is."""
         if not hasattr(self, "_known_classes"):
             known = {t: {c.lower(): reconcile.class_of_sql_type(typ) for c, typ in cols.items() if typ}
                      for t, cols in standin.source_columns(list(self.pk.values())).items()}
@@ -85,6 +88,13 @@ class Generator:
                             if raw:
                                 tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(raw)).lower()
                                 known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
+            # A DDL script that names no catalog describes the table of that schema and name in every catalog
+            # the estate uses; one that names it describes that table only.
+            estate = {t.lower() for e in self.result["edges"] for t in (e["src"], e["dst"])} | {w.table.lower() for w in self.result["writers"]} | set(known)
+            for name, columns in self.table_classes.items():
+                named = name.lower()
+                for tid in ([named] if named.count(".") >= 2 else sorted(t for t in estate if t.count(".") >= 2 and sqlx.TableId.parse(t).in_catalog == named)):
+                    known.setdefault(tid, {}).update(columns)
             self._known_classes = known
         return self._known_classes
 
@@ -521,10 +531,14 @@ class Generator:
                                  "note that dbt will also update existing keys unless merge_update_columns is restricted")
             if not key:
                 notes.append("INSERT ... SELECT became a full-rebuild table; confirm the original was not appending history")
+        sql, tree = self.conv(sel, cat, w.model, notes)
+        # What the select says about a column, then what is known about the table it loads: the old side of
+        # a reconciliation reads that table, so its own column types decide how a column is compared.
         col_types = reconcile.infer_select_classes(sel, cat, self.known_classes())
+        of_target = self.known_classes().get(w.table.lower(), {})
+        col_types.update({c: of_target[c.lower()] for c in (sqlx.select_columns(tree) or []) if c.lower() in of_target})
         if col_types:
             m["col_types"] = col_types
-        sql, tree = self.conv(sel, cat, w.model, notes)
         if len(key) == 1:
             m["tests"] += [(key[0], "unique"), (key[0], "not_null")]
         m.update(ctes=[("final", sql)], last="final", cols=sqlx.select_columns(tree), notes=notes, rank=1, key=key)
