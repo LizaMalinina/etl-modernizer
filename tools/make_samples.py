@@ -124,7 +124,7 @@ def package(name, conns, execs, order):
   </DTS:PrecedenceConstraints>
 </DTS:Executable>
 """
-    (OUT / f"{name}.dtsx").write_text(xml, encoding="utf-8")
+    (OUT / f"{name}.dtsx").write_text(xml, encoding="utf-8", newline="\n")
 
 
 def cols(*names, dt="wstr"):
