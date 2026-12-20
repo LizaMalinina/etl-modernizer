@@ -76,6 +76,15 @@ def cmd_reconcile_diff(a):
         raise SystemExit(1)
 
 
+def cmd_reconcile_queries(a):
+    cols = reconcile.parse_columns(a.columns)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "old.sql").write_text(reconcile.old_query(a.old_table, cols), encoding="utf-8")
+    (out / "new.sql").write_text(reconcile.new_query("", cols, a.target, relation=a.new_table), encoding="utf-8")
+    print(f"wrote {out / 'old.sql'} (T-SQL, {a.old_table}) and {out / 'new.sql'} ({a.target}, {a.new_table}); {len(cols)} columns")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="modernizer", description="Assess an SSIS estate and draft its dbt replacement.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -97,6 +106,13 @@ def main(argv=None):
     c.add_argument("--keys")
     c.add_argument("--out", default="crypto_inventory.csv")
     c.set_defaults(func=cmd_crypto)
+    q = sub.add_parser("reconcile-queries", help="write a reconciliation query pair for any old table and new table; no SSIS package needed")
+    q.add_argument("--old-table", required=True, help="old SQL Server table, for example DWH.dw.FactSales")
+    q.add_argument("--new-table", required=True, help="new table or view as it is written on the target, for example analytics.fct_sales")
+    q.add_argument("--columns", required=True, help='columns to compare with their class: "OrderID:numeric, Customer Name:text, OrderDate:date, Notes"')
+    q.add_argument("--target", default="fabric", choices=TARGETS)
+    q.add_argument("--out", default="reconciliation")
+    q.set_defaults(func=cmd_reconcile_queries)
     d = sub.add_parser("reconcile-diff", help="compare the saved results of an old-side and a new-side reconciliation query")
     d.add_argument("old", help="CSV with check_name, check_value from the old table")
     d.add_argument("new", help="CSV with check_name, check_value from the new model")

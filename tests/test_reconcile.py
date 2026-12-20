@@ -99,3 +99,23 @@ def test_reconcile_diff_command(tmp_path, capsys):
     with pytest.raises(SystemExit) as e:
         main(["reconcile-diff", str(tmp_path / "old.csv"), str(tmp_path / "bad.csv")])
     assert e.value.code == 1 and "DIFF row_count: old=10 new=9" in capsys.readouterr().out
+
+
+def test_reconcile_queries_command_works_without_a_package(tmp_path, capsys):
+    """The pair can be generated for any two tables, then run and compared."""
+    main(["reconcile-queries", "--old-table", "dw.Orders", "--new-table", "orders_model", "--target", "duckdb", "--out", str(tmp_path),
+          "--columns", "CustomerId:numeric, Full Name:text, Amount:numeric, OrderDate:date, Payload"])
+    assert "5 columns" in capsys.readouterr().out
+    con = duckdb.connect()
+    con.execute("create schema dw")
+    con.execute(f"create table dw.Orders as {ROWS}")
+    con.execute(f"create table orders_model as {ROWS}")
+    old = dict(con.execute(sqlglot.transpile((tmp_path / "old.sql").read_text(encoding="utf-8"), read="tsql", write="duckdb")[0]).fetchall())
+    new = dict(con.execute((tmp_path / "new.sql").read_text(encoding="utf-8")).fetchall())
+    assert old["Amount.sum"] == "30.7500" and "Payload.non_null" in old and reconcile.diff(old, new) == []
+
+
+def test_column_spec_is_validated():
+    assert reconcile.parse_columns("a:numeric, b c:text, d") == [("a", "numeric"), ("b c", "text"), ("d", "other")]
+    with pytest.raises(ValueError):
+        reconcile.parse_columns("a:money")

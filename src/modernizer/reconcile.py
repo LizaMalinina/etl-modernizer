@@ -27,8 +27,27 @@ TEXT = {"str", "wstr"}
 DATE = {"dbDate", "dbTimeStamp", "dbTimeStamp2", "date", "dbTimeStampOffset"}
 
 
+CLASSES = ("numeric", "text", "date", "other")
+
+
 def type_class(dtype):
+    """Check class of a column type: an SSIS type code, or one of the class names themselves."""
+    if dtype in CLASSES:
+        return dtype
     return "numeric" if dtype in NUMERIC else "text" if dtype in TEXT else "date" if dtype in DATE else "other"
+
+
+def parse_columns(spec):
+    """'OrderID:numeric, Customer Name:text, OrderDate:date, Notes' -> [(name, class)]. No class means non-null count only."""
+    out = []
+    for part in spec.split(","):
+        name, _sep, cls = part.strip().rpartition(":") if ":" in part else (part.strip(), "", "other")
+        cls = cls.strip().lower() or "other"
+        if cls not in CLASSES:
+            raise ValueError(f"unknown column class '{cls}' for '{name}': use one of {', '.join(CLASSES)}")
+        if name.strip():
+            out.append((name.strip(), cls))
+    return out
 
 
 def _tsql_ident(name):
@@ -52,8 +71,10 @@ def _checks(column, cls):
 
 def old_query(table, columns):
     """T-SQL for the old table. table: catalog.schema.table; columns: [(name, dtype)]."""
-    cat, schema, name = table.split(".", 2)
-    src = ".".join(_tsql_ident(p) for p in (cat, schema, name)) if cat != "unknown" else ".".join(_tsql_ident(p) for p in (schema, name))
+    parts = table.split(".")
+    if len(parts) == 3 and parts[0] == "unknown":
+        parts = parts[1:]
+    src = ".".join(_tsql_ident(p) for p in parts)
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {src}"]
     for col, dtype in columns:
         for check, old, _new in _checks(col, type_class(dtype)):
@@ -63,8 +84,8 @@ def old_query(table, columns):
     return "\nunion all\n".join(parts) + "\norder by 1;\n"
 
 
-def new_query(model, columns, dialect):
-    """dbt analysis for the new model in the target dialect."""
+def new_query(model, columns, dialect, relation=None):
+    """Query for the new side in the target dialect: a dbt analysis on `model`, or plain SQL on `relation` when given."""
     ref = "zzrefmodelzz"
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {ref}"]
     for col, dtype in columns:
@@ -73,7 +94,7 @@ def new_query(model, columns, dialect):
             literal = check.replace("'", "''")
             parts.append(f"select '{literal}', cast({new.format(c=ident)} as varchar(60)) from {ref}")
     sql = "\nunion all\n".join(sqlglot.transpile(p, read="postgres", write=dialect)[0] for p in parts) + "\norder by 1\n"
-    return sql.replace(ref, "{{ ref('%s') }}" % model)
+    return sql.replace(ref, relation or "{{ ref('%s') }}" % model)
 
 
 def model_columns(m):
