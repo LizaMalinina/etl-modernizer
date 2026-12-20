@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSIS migration assessment</title>
+<style>
+:root{--ink:#14202b;--mute:#5b6b7a;--line:#dde3ea;--bg:#f6f8fa;--card:#fff;--auto:#1f8a5b;--review:#c98a12;--manual:#c2413b;--out:#5a6fd6;--accent:#0b5cad}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg)}
+main{max-width:1080px;margin:0 auto;padding:32px 20px 60px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:19px;margin:36px 0 10px}p{margin:6px 0}.sub{color:var(--mute)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:22px 0}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.kpi b{display:block;font-size:26px;line-height:1.2}.kpi span{color:var(--mute);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;overflow-x:auto}
+.bar{display:flex;height:26px;border-radius:6px;overflow:hidden;margin:10px 0 6px}.bar div{color:#fff;font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center;min-width:0}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--mute)}.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+table{border-collapse:collapse;width:100%;font-size:13.5px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;font-weight:600;color:#fff;white-space:nowrap}
+.auto{background:var(--auto)}.review{background:var(--review)}.manual{background:var(--manual)}.out{background:var(--out)}.grey{background:#8795a3}
+.P0{background:#8f1d1d}.P1{background:var(--manual)}.P2,.P2q{background:var(--review)}.P3{background:#8795a3}.OK{background:var(--auto)}.na{background:#b9c2cc}
+.note{border-left:4px solid var(--accent);background:#eef5fc;padding:10px 14px;border-radius:0 8px 8px 0;margin:12px 0;font-size:14px}
+code{font:12.5px ui-monospace,Menlo,Consolas,monospace}
+ul{margin:6px 0;padding-left:20px}footer{margin-top:40px;color:var(--mute);font-size:12.5px}
+</style></head><body><main>
+<h1>SSIS migration assessment</h1>
+<p class="sub">5 SSIS packages assessed on 2026-12-20 · target platform: DuckDB with dbt</p>
+
+<div class="kpis">
+  <div class="kpi"><b>5</b><span>packages · 21 tasks · 27 data-flow components</span></div>
+  <div class="kpi"><b>10</b><span>dbt models drafted automatically</span></div>
+  <div class="kpi"><b>57%</b><span>of complexity converted to draft code</span></div>
+  <div class="kpi"><b>13–24 days</b><span>estimated migration effort</span></div>
+  <div class="kpi"><b>46%</b><span>less effort than a manual rewrite (model estimate)</span></div>
+</div>
+
+<h2>How much converts by itself</h2>
+<div class="card">
+  <div class="bar">
+    <div class="auto" style="width:35%">35%</div><div class="review" style="width:22%">22%</div>
+    <div class="manual" style="width:31%">31%</div><div class="out" style="width:12%">12%</div>
+  </div>
+  <div class="legend">
+    <span><i class="dot auto"></i>Converted automatically</span><span><i class="dot review"></i>Converted, needs a person to check the logic</span>
+    <span><i class="dot manual"></i>Manual work (custom code, procedures)</span><span><i class="dot out"></i>Moves to ingestion or the scheduler, not dbt</span>
+  </div>
+  <p class="sub" style="margin-top:10px">Shares are of complexity points, not of package count. One script task outweighs several simple loads.</p>
+</div>
+
+<h2>Packages and migration order</h2>
+<div class="card"><table>
+<tr><th>Package</th><th>Wave</th><th>Size</th><th class="n">Tasks</th><th class="n">Points</th><th class="n">Est. hours</th><th>Depends on</th></tr>
+<tr><td><b>Load_Dim_Customer</b></td><td>1</td>
+<td><span class="tag review">medium</span></td>
+<td class="n">4</td><td class="n">16.0</td><td class="n">12.1</td><td>–</td></tr><tr><td><b>Load_Dim_Product</b></td><td>1</td>
+<td><span class="tag auto">simple</span></td>
+<td class="n">3</td><td class="n">7.0</td><td class="n">7.3</td><td>–</td></tr><tr><td><b>Load_Fact_Sales</b></td><td>2</td>
+<td><span class="tag review">medium</span></td>
+<td class="n">4</td><td class="n">23.0</td><td class="n">20.7</td><td>Load_Dim_Customer, Load_Dim_Product</td></tr><tr><td><b>Load_Finance_GL</b></td><td>1</td>
+<td><span class="tag manual">complex</span></td>
+<td class="n">5</td><td class="n">30.5</td><td class="n">68.0</td><td>–</td></tr><tr><td><b>Master_Nightly</b></td><td>scheduler</td>
+<td><span class="tag auto">simple</span></td>
+<td class="n">5</td><td class="n">4.0</td><td class="n">8.0</td><td>–</td></tr>
+</table>
+<p class="sub" style="margin-top:10px">A wave can start once the waves before it are live, because its packages read tables those waves produce.
+Master_Nightly only schedules other packages: it is replaced by the dbt dependency graph plus a scheduler.</p></div>
+
+<h2>Where the manual work is</h2>
+<div class="card"><table>
+<tr><th>Package</th><th>Task</th><th>Item</th><th class="n">Points</th><th>Why it cannot be generated</th></tr>
+<tr><td>Load_Finance_GL</td><td>Fetch FX rates from API</td><td>Fetch FX rates from API</td><td class="n">8</td><td>custom C#/VB code: port to Python or an orchestrator task; 66 lines of code</td></tr><tr><td>Load_Finance_GL</td><td>Load GL balances</td><td>Apply allocation rules</td><td class="n">8</td><td>custom C#/VB code: port the logic by hand; 37 lines of code</td></tr><tr><td>Load_Finance_GL</td><td>Rebuild GL staging</td><td>EXECUTE dbo.usp_RebuildGLStaging @PeriodKey = ?</td><td class="n">6</td><td>stored procedure: its body is not in the package and must be assessed separately</td></tr><tr><td>Load_Finance_GL</td><td>Flag closed periods</td><td>UPDATE dw.DimPeriod SET IsClosed = 1 WHERE PeriodEnd < DATEADD(MONTH, </td><td class="n">3</td><td>in-place update: fold the rule into the model that builds the table</td></tr>
+</table></div>
+
+<h2>Table lineage</h2>
+<div class="card"><svg viewBox="0 0 1368 508" width="100%" style="max-width:1368px;min-width:760px" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Table lineage"><rect x="4" y="6" width="11" height="11" rx="2" fill="#0b5cad"/><text x="20" y="16" font-size="12" fill="#5b6b7a">CRM</text><rect x="55" y="6" width="11" height="11" rx="2" fill="#1f8a5b"/><text x="71" y="16" font-size="12" fill="#5b6b7a">DWH</text><rect x="106" y="6" width="11" height="11" rx="2" fill="#8a5cd6"/><text x="122" y="16" font-size="12" fill="#5b6b7a">ERP</text><rect x="157" y="6" width="11" height="11" rx="2" fill="#c98a12"/><text x="173" y="16" font-size="12" fill="#5b6b7a">files</text><path d="M204,54.0 C249.0,54.0 249.0,54.0 294,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M784,54.0 C829.0,54.0 829.0,54.0 874,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M784,54.0 C829.0,54.0 829.0,106.0 874,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M784,106.0 C829.0,106.0 829.0,54.0 874,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M784,106.0 C829.0,106.0 829.0,106.0 874,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M1074,54.0 C1119.0,54.0 1119.0,54.0 1164,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,106.0 C394.0,106.0 394.0,54.0 584,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M494,106.0 C539.0,106.0 539.0,54.0 584,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M494,54.0 C539.0,54.0 539.0,54.0 584,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M494,210.0 C539.0,210.0 539.0,106.0 584,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M494,262.0 C539.0,262.0 539.0,106.0 584,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,158.0 C249.0,158.0 249.0,106.0 294,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,210.0 C249.0,210.0 249.0,158.0 294,158.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,262.0 C539.0,262.0 539.0,54.0 874,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,262.0 C539.0,262.0 539.0,106.0 874,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,314.0 C539.0,314.0 539.0,54.0 874,54.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,314.0 C539.0,314.0 539.0,106.0 874,106.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,366.0 C249.0,366.0 249.0,210.0 294,210.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,418.0 C249.0,418.0 249.0,262.0 294,262.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><path d="M204,470.0 C249.0,470.0 249.0,314.0 294,314.0" fill="none" stroke="#9aa8b6" stroke-width="1.3"/><rect x="4" y="34" width="200" height="40" rx="6" fill="#fff" stroke="#0b5cad" stroke-width="1.5"/><rect x="4" y="34" width="5" height="40" rx="2" fill="#0b5cad"/><text x="18" y="51" font-size="12.5" font-weight="600" fill="#14202b">dbo.CustomerSegment</text><text x="18" y="66" font-size="10.5" fill="#5b6b7a">CRM</text><rect x="584" y="34" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="584" y="34" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="598" y="51" font-size="12.5" font-weight="600" fill="#14202b">dw.DimCustomer</text><text x="598" y="66" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="584" y="86" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="584" y="86" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="598" y="103" font-size="12.5" font-weight="600" fill="#14202b">dw.DimProduct</text><text x="598" y="118" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="294" y="138" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="294" y="138" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="308" y="155" font-size="12.5" font-weight="600" fill="#14202b">dw.FactGLBalance</text><text x="308" y="170" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="874" y="34" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="874" y="34" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="888" y="51" font-size="12.5" font-weight="600" fill="#14202b">dw.FactSales</text><text x="888" y="66" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="1164" y="34" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="1164" y="34" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="1178" y="51" font-size="12.5" font-weight="600" fill="#14202b">mart.SalesDaily</text><text x="1178" y="66" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="4" y="86" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="4" y="86" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="18" y="103" font-size="12.5" font-weight="600" fill="#14202b">ref.Country</text><text x="18" y="118" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="294" y="86" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="294" y="86" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="308" y="103" font-size="12.5" font-weight="600" fill="#14202b">stg.Customer</text><text x="308" y="118" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="294" y="34" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="294" y="34" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="308" y="51" font-size="12.5" font-weight="600" fill="#14202b">stg.CustomerSegment</text><text x="308" y="66" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="294" y="294" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="294" y="294" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="308" y="311" font-size="12.5" font-weight="600" fill="#14202b">stg.PriceList</text><text x="308" y="326" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="294" y="190" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="294" y="190" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="308" y="207" font-size="12.5" font-weight="600" fill="#14202b">stg.Product</text><text x="308" y="222" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="294" y="242" width="200" height="40" rx="6" fill="#fff" stroke="#1f8a5b" stroke-width="1.5"/><rect x="294" y="242" width="5" height="40" rx="2" fill="#1f8a5b"/><text x="308" y="259" font-size="12.5" font-weight="600" fill="#14202b">stg.ProductCategory</text><text x="308" y="274" font-size="10.5" fill="#5b6b7a">DWH</text><rect x="4" y="138" width="200" height="40" rx="6" fill="#fff" stroke="#8a5cd6" stroke-width="1.5"/><rect x="4" y="138" width="5" height="40" rx="2" fill="#8a5cd6"/><text x="18" y="155" font-size="12.5" font-weight="600" fill="#14202b">dbo.Customer</text><text x="18" y="170" font-size="10.5" fill="#5b6b7a">ERP</text><rect x="4" y="190" width="200" height="40" rx="6" fill="#fff" stroke="#8a5cd6" stroke-width="1.5"/><rect x="4" y="190" width="5" height="40" rx="2" fill="#8a5cd6"/><text x="18" y="207" font-size="12.5" font-weight="600" fill="#14202b">dbo.GLEntry</text><text x="18" y="222" font-size="10.5" fill="#5b6b7a">ERP</text><rect x="4" y="242" width="200" height="40" rx="6" fill="#fff" stroke="#8a5cd6" stroke-width="1.5"/><rect x="4" y="242" width="5" height="40" rx="2" fill="#8a5cd6"/><text x="18" y="259" font-size="12.5" font-weight="600" fill="#14202b">dbo.OrderHeader</text><text x="18" y="274" font-size="10.5" fill="#5b6b7a">ERP</text><rect x="4" y="294" width="200" height="40" rx="6" fill="#fff" stroke="#8a5cd6" stroke-width="1.5"/><rect x="4" y="294" width="5" height="40" rx="2" fill="#8a5cd6"/><text x="18" y="311" font-size="12.5" font-weight="600" fill="#14202b">dbo.OrderLine</text><text x="18" y="326" font-size="10.5" fill="#5b6b7a">ERP</text><rect x="4" y="346" width="200" height="40" rx="6" fill="#fff" stroke="#8a5cd6" stroke-width="1.5"/><rect x="4" y="346" width="5" height="40" rx="2" fill="#8a5cd6"/><text x="18" y="363" font-size="12.5" font-weight="600" fill="#14202b">dbo.Product</text><text x="18" y="378" font-size="10.5" fill="#5b6b7a">ERP</text><rect x="4" y="398" width="200" height="40" rx="6" fill="#fff" stroke="#8a5cd6" stroke-width="1.5"/><rect x="4" y="398" width="5" height="40" rx="2" fill="#8a5cd6"/><text x="18" y="415" font-size="12.5" font-weight="600" fill="#14202b">dbo.ProductCategory</text><text x="18" y="430" font-size="10.5" fill="#5b6b7a">ERP</text><rect x="874" y="86" width="200" height="40" rx="6" fill="#fff" stroke="#c98a12" stroke-width="1.5"/><rect x="874" y="86" width="5" height="40" rx="2" fill="#c98a12"/><text x="888" y="103" font-size="12.5" font-weight="600" fill="#14202b">export.ff_rejects</text><text x="888" y="118" font-size="10.5" fill="#5b6b7a">files</text><rect x="4" y="450" width="200" height="40" rx="6" fill="#fff" stroke="#c98a12" stroke-width="1.5"/><rect x="4" y="450" width="5" height="40" rx="2" fill="#c98a12"/><text x="18" y="467" font-size="12.5" font-weight="600" fill="#14202b">landing.ff_price_list</text><text x="18" y="482" font-size="10.5" fill="#5b6b7a">files</text></svg>
+<p class="sub" style="margin-top:8px">Read left to right: source systems, staging, warehouse, marts. Colour marks the database a table lives in.</p></div>
+
+<h2>Draft dbt models</h2>
+<div class="card"><table>
+<tr><th>Model</th><th>Replaces table</th><th>From package / task</th><th>Status</th><th>Open points</th></tr>
+<tr><td><code>marts/core/dim_customer</code></td><td>DWH.dw.DimCustomer</td><td>Load_Dim_Customer / Load DimCustomer</td>
+<td><span class="tag review">review</span></td><td class="n">3</td></tr><tr><td><code>marts/core/dim_product</code></td><td>DWH.dw.DimProduct</td><td>Load_Dim_Product / Insert new products</td>
+<td><span class="tag review">review</span></td><td class="n">2</td></tr><tr><td><code>marts/core/fct_gl_balance</code></td><td>DWH.dw.FactGLBalance</td><td>Load_Finance_GL / Load GL balances</td>
+<td><span class="tag manual">manual</span></td><td class="n">2</td></tr><tr><td><code>marts/core/fct_sales</code></td><td>DWH.dw.FactSales</td><td>Load_Fact_Sales / Load FactSales</td>
+<td><span class="tag review">review</span></td><td class="n">0</td></tr><tr><td><code>marts/mart/sales_daily</code></td><td>DWH.mart.SalesDaily</td><td>Load_Fact_Sales / Refresh daily sales mart</td>
+<td><span class="tag review">review</span></td><td class="n">1</td></tr><tr><td><code>staging/stg_customer</code></td><td>DWH.stg.Customer</td><td>Load_Dim_Customer / Stage customers</td>
+<td><span class="tag auto">auto</span></td><td class="n">0</td></tr><tr><td><code>staging/stg_customer_segment</code></td><td>DWH.stg.CustomerSegment</td><td>Load_Dim_Customer / Stage CRM segments</td>
+<td><span class="tag auto">auto</span></td><td class="n">0</td></tr><tr><td><code>staging/stg_price_list</code></td><td>DWH.stg.PriceList</td><td>Load_Fact_Sales / Load price list</td>
+<td><span class="tag review">review</span></td><td class="n">1</td></tr><tr><td><code>staging/stg_product</code></td><td>DWH.stg.Product</td><td>Load_Dim_Product / Stage products</td>
+<td><span class="tag auto">auto</span></td><td class="n">0</td></tr><tr><td><code>staging/stg_product_category</code></td><td>DWH.stg.ProductCategory</td><td>Load_Dim_Product / Stage product categories</td>
+<td><span class="tag auto">auto</span></td><td class="n">0</td></tr>
+</table>
+<p class="sub" style="margin-top:10px">Also generated: 9 source definitions, 6 data tests, 1 snapshot(s) for slowly changing dimensions,
+1 warning test(s) replacing reject files. Details per model are in <code>MIGRATION_NOTES.md</code> inside the generated project.</p></div>
+
+
+<h2>Cryptographic dependencies of the data platform</h2>
+<div class="note">What protects this data in transit, and how urgent is a change? Priority combines the weakness found with how many years the data must stay
+confidential. P0 is a problem today, with or without quantum computers. P1 means recorded traffic would still be sensitive when it becomes decryptable.</div>
+<div class="card"><table>
+<tr><th>Priority</th><th>Connection</th><th>Type</th><th>Endpoint</th><th>Data</th><th class="n">Years</th><th>Finding</th></tr>
+<tr><td><span class="tag P0">P0</span></td><td><b>FTP_Partner</b><br><span class="sub">ssis-config</span></td>
+<td>FTP</td><td>ftp.partner.example:21</td>
+<td>partner price files</td><td class="n">2</td><td>plain FTP: credentials and files cross the network unencrypted; move to SFTP/HTTPS now</td></tr><tr><td><span class="tag P0">P0</span></td><td><b>SMTP_Ops</b><br><span class="sub">ssis-config</span></td>
+<td>SMTP</td><td>mail.corp.example</td>
+<td>operational notifications</td><td class="n">1</td><td>SMTP without TLS</td></tr><tr><td><span class="tag P0">P0</span></td><td><b>SRC_CRM</b><br><span class="sub">ssis-config</span></td>
+<td>ADO.NET</td><td>crm-sql02</td>
+<td>customer segments (personal data)</td><td class="n">10</td><td>encryption not requested by the client: traffic is plaintext unless the server forces TLS; SQL login (password supplied by package configuration): check where it is stored</td></tr><tr><td><span class="tag P0">P0</span></td><td><b>SRC_ERP</b><br><span class="sub">ssis-config</span></td>
+<td>OLEDB</td><td>erp-sql01</td>
+<td>customer and order data</td><td class="n">10</td><td>encryption not requested by the client: traffic is plaintext unless the server forces TLS; deprecated driver SQLNCLI11.1: no TDS 8.0, so no TLS 1.3 and no route to post-quantum key exchange; replace the driver first</td></tr><tr><td><span class="tag P1">P1</span></td><td><b>DWH</b><br><span class="sub">ssis-config</span></td>
+<td>OLEDB</td><td>dwh-sql01</td>
+<td>warehouse incl. finance</td><td class="n">15</td><td>TLS is on, but without Encrypt=Strict SQL Server uses TDS 7.x, which stops at TLS 1.2; hybrid post-quantum key exchange needs TLS 1.3 (Encrypt=Strict, SQL Server 2022 or later, current driver)</td></tr><tr><td><span class="tag na">n/a</span></td><td><b>FF_PriceList</b><br><span class="sub">ssis-config</span></td>
+<td>FLATFILE</td><td></td>
+<td></td><td class="n">?</td><td>local or share file: check disk/share encryption and who can read it</td></tr><tr><td><span class="tag na">n/a</span></td><td><b>FF_Rejects</b><br><span class="sub">ssis-config</span></td>
+<td>FLATFILE</td><td></td>
+<td></td><td class="n">?</td><td>local or share file: check disk/share encryption and who can read it</td></tr>
+</table></div>
+
+
+<h2>Assumptions behind the numbers</h2>
+<div class="card"><ul>
+<li>Effort = complexity points × hours per point by conversion mode
+(auto 0.4h, review 0.9h, manual 2.5h, ingest 1.5h, orchestration 1.0h, dropped 0.1h),
+plus 3.0h per package for reconciliation testing, plus 25% project overhead. Range is ±30%.</li>
+<li>The manual baseline assumes 2.5h per point for everything. Both sets of rates are starting assumptions in <code>effort.yml</code>
+and should be calibrated on the first two or three real migrations.</li>
+<li>Stored procedures and script code are counted but not read: their bodies need a separate look.</li>
+<li>Row volumes, run times and data quality are not visible in package files and are not part of this estimate.</li>
+<li>Generated SQL is a draft. Every model carries a status and a TODO list; none should go live without reconciliation against the old table.</li>
+</ul></div>
+<footer>Generated by etl-modernizer. Static analysis of package files only; nothing was executed against source systems.</footer>
+</main>
+</body></html>

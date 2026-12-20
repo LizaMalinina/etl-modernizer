@@ -1,0 +1,87 @@
+"""Command line: modernizer assess <ssis folder> --out <dir> [--target fabric]"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+from pathlib import Path
+
+import yaml
+
+from . import crypto
+from .assess import assess, mermaid
+from .dbtgen import Generator
+from .dtsx import parse_folder
+from .report import render
+
+TARGETS = ["fabric", "tsql", "snowflake", "databricks", "bigquery", "postgres", "duckdb"]
+
+
+def cmd_assess(a):
+    packages = parse_folder(a.folder)
+    if not packages:
+        raise SystemExit(f"no .dtsx files under {a.folder}")
+    effort = yaml.safe_load(Path(a.effort).read_text()) if a.effort else None
+    result = assess(packages, effort)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    proj = out / "dbt_project"
+    shutil.rmtree(proj, ignore_errors=True)
+    gen = Generator(packages, result, a.target).run()
+    gen.write(proj)
+    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text()) if a.data_lifetime else {}
+    endpoints = (yaml.safe_load(Path(a.endpoints).read_text()) or {}).get("endpoints", []) if a.endpoints else []
+    rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
+    crypto.write_csv(rows, out / "crypto_inventory.csv")
+    (out / "lineage.mmd").write_text(mermaid(result["edges"]) + "\n")
+    (out / "report.html").write_text(render(result, gen, rows, a.target, a.title), encoding="utf-8")
+    dump = {k: result[k] for k in ("totals", "packages", "items", "edges", "waves", "orchestrators", "hotspots", "effort")}
+    dump["models"] = [{k: m[k] for k in ("name", "folder", "package", "task", "table", "rank", "notes")} for m in gen.models]
+    dump["crypto"] = rows
+    (out / "assessment.json").write_text(json.dumps(dump, indent=2, default=str))
+    t = result["totals"]
+    print(f"{t['packages']} packages, {t['tasks']} tasks, {t['points']} complexity points")
+    print(f"converted: {t['pct_auto']}% automatic, {t['pct_review']}% needs review, {t['pct_manual']}% manual, {t['pct_outside_dbt']}% outside dbt")
+    print(f"estimated effort: {t['hours_low']}-{t['hours_high']} hours ({t['days_low']}-{t['days_high']} days); manual baseline {t['manual_baseline_hours']} hours")
+    print(f"{len(gen.models)} draft models in {proj}")
+    print(f"crypto inventory: {len(rows)} entries, " + ", ".join(f"{p}: {sum(1 for r in rows if r['priority'] == p)}" for p in ("P0", "P1", "P2", "P2?", "P3") if any(r['priority'] == p for r in rows)))
+    print(f"report: {out / 'report.html'}")
+
+
+def cmd_crypto(a):
+    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text()) if a.data_lifetime else {}
+    endpoints = (yaml.safe_load(Path(a.endpoints).read_text()) or {}).get("endpoints", []) if a.endpoints else []
+    packages = parse_folder(a.ssis) if a.ssis else []
+    rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
+    crypto.write_csv(rows, a.out)
+    for r in rows:
+        print(f"{r['priority']:4} {r['asset']:22} {r['exposure']:24} {r['findings'][:90]}")
+    print(f"wrote {a.out}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="modernizer", description="Assess an SSIS estate and draft its dbt replacement.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("assess", help="inventory, estimate, lineage, draft dbt project, report")
+    s.add_argument("folder")
+    s.add_argument("--out", default="out")
+    s.add_argument("--target", default="fabric", choices=TARGETS)
+    s.add_argument("--effort", help="YAML overriding the effort assumptions")
+    s.add_argument("--data-lifetime", help="YAML: how long each connection's data must stay confidential")
+    s.add_argument("--endpoints", help="YAML list of TLS endpoints to scan live")
+    s.add_argument("--keys", help="folder with certificate (.pem/.crt) and SSH public key (.pub) files")
+    s.add_argument("--title", default="SSIS migration assessment")
+    s.set_defaults(func=cmd_assess)
+    c = sub.add_parser("crypto", help="crypto dependency inventory only")
+    c.add_argument("--ssis")
+    c.add_argument("--data-lifetime")
+    c.add_argument("--endpoints")
+    c.add_argument("--keys")
+    c.add_argument("--out", default="crypto_inventory.csv")
+    c.set_defaults(func=cmd_crypto)
+    a = ap.parse_args(argv)
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

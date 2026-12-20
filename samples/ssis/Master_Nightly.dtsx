@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" DTS:CreationName="Microsoft.Package" DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="Master_Nightly" DTS:DTSID="{6469A7A4-8453-C3DE-49BC-DD677885D81E}" DTS:LastModifiedProductVersion="15.0.2000.180" DTS:VersionBuild="42">
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[FTP_Partner]" DTS:CreationName="FTP" DTS:DTSID="{C684ECFB-B222-970D-109A-2152A185568D}" DTS:ObjectName="FTP_Partner">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="ftp.partner.example:21" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Executables>
+    <DTS:Executable DTS:refId="Package\Download partner files" DTS:CreationName="Microsoft.FtpTask" DTS:ExecutableType="Microsoft.FtpTask" DTS:ObjectName="Download partner files">
+      
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Run Load_Dim_Customer" DTS:CreationName="Microsoft.ExecutePackageTask" DTS:ExecutableType="Microsoft.ExecutePackageTask" DTS:ObjectName="Run Load_Dim_Customer">
+      <DTS:ObjectData><ExecutePackageTask><UseProjectReference>True</UseProjectReference><PackageName>Load_Dim_Customer.dtsx</PackageName></ExecutePackageTask></DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Run Load_Dim_Product" DTS:CreationName="Microsoft.ExecutePackageTask" DTS:ExecutableType="Microsoft.ExecutePackageTask" DTS:ObjectName="Run Load_Dim_Product">
+      <DTS:ObjectData><ExecutePackageTask><UseProjectReference>True</UseProjectReference><PackageName>Load_Dim_Product.dtsx</PackageName></ExecutePackageTask></DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Run Load_Fact_Sales" DTS:CreationName="Microsoft.ExecutePackageTask" DTS:ExecutableType="Microsoft.ExecutePackageTask" DTS:ObjectName="Run Load_Fact_Sales">
+      <DTS:ObjectData><ExecutePackageTask><UseProjectReference>True</UseProjectReference><PackageName>Load_Fact_Sales.dtsx</PackageName></ExecutePackageTask></DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Run Load_Finance_GL" DTS:CreationName="Microsoft.ExecutePackageTask" DTS:ExecutableType="Microsoft.ExecutePackageTask" DTS:ObjectName="Run Load_Finance_GL">
+      <DTS:ObjectData><ExecutePackageTask><UseProjectReference>True</UseProjectReference><PackageName>Load_Finance_GL.dtsx</PackageName></ExecutePackageTask></DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 1]" DTS:From="Package\Download partner files" DTS:To="Package\Run Load_Dim_Customer" DTS:ObjectName="Constraint 1" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 2]" DTS:From="Package\Download partner files" DTS:To="Package\Run Load_Dim_Product" DTS:ObjectName="Constraint 2" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 3]" DTS:From="Package\Run Load_Dim_Customer" DTS:To="Package\Run Load_Fact_Sales" DTS:ObjectName="Constraint 3" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 4]" DTS:From="Package\Run Load_Dim_Product" DTS:To="Package\Run Load_Fact_Sales" DTS:ObjectName="Constraint 4" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 5]" DTS:From="Package\Run Load_Fact_Sales" DTS:To="Package\Run Load_Finance_GL" DTS:ObjectName="Constraint 5" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

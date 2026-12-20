@@ -1,0 +1,6 @@
+# TLS endpoints of the data platform to scan live. Fill in your own and pass with --endpoints.
+# Run the scan from a machine with OpenSSL 3.5 or newer, otherwise hybrid post-quantum
+# groups cannot be detected and the tool reports the result as inconclusive.
+endpoints: []
+#  - {name: "warehouse SQL endpoint", host: mywarehouse.example.com, port: 443, kind: HTTPS, data: "warehouse", confidential_years: 15}
+#  - {name: "partner SFTP", host: sftp.partner.example, port: 22, kind: SSH, protocol_note: "SSH: check the server's KexAlgorithms for a hybrid mlkem or sntrup group"}

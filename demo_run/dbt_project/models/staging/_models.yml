@@ -1,0 +1,13 @@
+version: 2
+models:
+- name: stg_customer
+  description: 'Draft converted from SSIS package Load_Dim_Customer, task ''Stage customers''. Conversion status: AUTO.'
+- name: stg_customer_segment
+  description: 'Draft converted from SSIS package Load_Dim_Customer, task ''Stage CRM segments''. Conversion status: AUTO.'
+- name: stg_product
+  description: 'Draft converted from SSIS package Load_Dim_Product, task ''Stage products''. Conversion status: AUTO.'
+- name: stg_product_category
+  description: 'Draft converted from SSIS package Load_Dim_Product, task ''Stage product categories''. Conversion status:
+    AUTO.'
+- name: stg_price_list
+  description: 'Draft converted from SSIS package Load_Fact_Sales, task ''Load price list''. Conversion status: REVIEW.'

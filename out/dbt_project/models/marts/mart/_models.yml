@@ -1,0 +1,4 @@
+version: 2
+models:
+- name: sales_daily
+  description: 'Draft converted from SSIS package Load_Fact_Sales, task ''Refresh daily sales mart''. Conversion status: REVIEW.'

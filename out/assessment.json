@@ -1,0 +1,878 @@
+{
+  "totals": {
+    "packages": 5,
+    "tasks": 21,
+    "components": 27,
+    "points": 80.5,
+    "models": 10,
+    "pct_auto": 35,
+    "pct_review": 22,
+    "pct_manual": 31,
+    "pct_outside_dbt": 12,
+    "hours": 145,
+    "hours_low": 102,
+    "hours_high": 189,
+    "days_low": 12.7,
+    "days_high": 23.6,
+    "manual_baseline_hours": 270,
+    "saving_pct": 46
+  },
+  "packages": [
+    {
+      "package": "Load_Dim_Customer",
+      "tasks": 4,
+      "components": 9,
+      "points": 16.0,
+      "by_mode": {
+        "dropped": 1.0,
+        "auto": 9.0,
+        "review": 6.0
+      },
+      "hours": 12.1,
+      "band": "medium",
+      "depends_on": [],
+      "wave": 1
+    },
+    {
+      "package": "Load_Dim_Product",
+      "tasks": 3,
+      "components": 4,
+      "points": 7.0,
+      "by_mode": {
+        "auto": 4.0,
+        "review": 3.0
+      },
+      "hours": 7.3,
+      "band": "simple",
+      "depends_on": [],
+      "wave": 1
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "tasks": 4,
+      "components": 10,
+      "points": 23.0,
+      "by_mode": {
+        "auto": 9.0,
+        "review": 9.0,
+        "orchestration": 3.0,
+        "ingest": 2.0
+      },
+      "hours": 20.7,
+      "band": "medium",
+      "depends_on": [
+        "Load_Dim_Customer",
+        "Load_Dim_Product"
+      ],
+      "wave": 2
+    },
+    {
+      "package": "Load_Finance_GL",
+      "tasks": 5,
+      "components": 4,
+      "points": 30.5,
+      "by_mode": {
+        "manual": 25.0,
+        "auto": 5.0,
+        "orchestration": 0.5
+      },
+      "hours": 68.0,
+      "band": "complex",
+      "depends_on": [],
+      "wave": 1
+    },
+    {
+      "package": "Master_Nightly",
+      "tasks": 5,
+      "components": 0,
+      "points": 4.0,
+      "by_mode": {
+        "ingest": 2.0,
+        "orchestration": 2.0
+      },
+      "hours": 8.0,
+      "band": "simple",
+      "depends_on": [],
+      "wave": 0
+    }
+  ],
+  "items": [
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Truncate staging",
+      "item": "TRUNCATE TABLE stg.Customer",
+      "kind": "sql_truncate",
+      "mode": "dropped",
+      "points": 0.5,
+      "note": "dbt materialisations rebuild the table"
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Truncate staging",
+      "item": "TRUNCATE TABLE stg.CustomerSegment",
+      "kind": "sql_truncate",
+      "mode": "dropped",
+      "points": 0.5,
+      "note": "dbt materialisations rebuild the table"
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Stage customers",
+      "item": "ERP Customer",
+      "kind": "source_table",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Stage customers",
+      "item": "stg Customer",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Stage CRM segments",
+      "item": "CRM Segments",
+      "kind": "source_table",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Stage CRM segments",
+      "item": "stg CustomerSegment",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Load DimCustomer",
+      "item": "Staged customers",
+      "kind": "source_query",
+      "mode": "auto",
+      "points": 2,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Load DimCustomer",
+      "item": "Derive names",
+      "kind": "derived",
+      "mode": "review",
+      "points": 2.0,
+      "note": "expressions translated; check each one"
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Load DimCustomer",
+      "item": "Lookup country",
+      "kind": "lookup",
+      "mode": "auto",
+      "points": 2,
+      "note": "becomes a left join plus a relationships test"
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Load DimCustomer",
+      "item": "SCD DimCustomer",
+      "kind": "scd",
+      "mode": "review",
+      "points": 4,
+      "note": "becomes a dbt snapshot; confirm key and tracked columns"
+    },
+    {
+      "package": "Load_Dim_Customer",
+      "task": "Load DimCustomer",
+      "item": "DimCustomer",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Product",
+      "task": "Stage products",
+      "item": "ERP Product",
+      "kind": "source_table",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Product",
+      "task": "Stage products",
+      "item": "stg Product",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Product",
+      "task": "Stage product categories",
+      "item": "ERP ProductCategory",
+      "kind": "source_table",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Product",
+      "task": "Stage product categories",
+      "item": "stg ProductCategory",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Dim_Product",
+      "task": "Insert new products",
+      "item": "INSERT INTO dw.DimProduct (ProductCode, ProductName, Category, UnitCos",
+      "kind": "sql_insert_select",
+      "mode": "review",
+      "points": 3,
+      "note": "becomes a model; check load semantics (append vs rebuild)"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "ERP order lines",
+      "kind": "source_query",
+      "mode": "auto",
+      "points": 2,
+      "note": ""
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "Lookup customer key",
+      "kind": "lookup",
+      "mode": "auto",
+      "points": 2,
+      "note": "becomes a left join plus a relationships test"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "Lookup product key",
+      "kind": "lookup",
+      "mode": "auto",
+      "points": 2,
+      "note": "becomes a left join plus a relationships test"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "Amounts",
+      "kind": "derived",
+      "mode": "review",
+      "points": 2.0,
+      "note": "expressions translated; check each one"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "Valid rows",
+      "kind": "split",
+      "mode": "review",
+      "points": 2,
+      "note": "becomes a where clause; rejected rows should become a test"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "FactSales",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "item": "Reject file",
+      "kind": "file_destination",
+      "mode": "review",
+      "points": 1,
+      "note": "file export: replace with a test or an export job"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Refresh daily sales mart",
+      "item": "MERGE INTO mart.SalesDaily AS t USING (SELECT OrderDateKey AS OrderDat",
+      "kind": "sql_merge",
+      "mode": "review",
+      "points": 4,
+      "note": "becomes an incremental model with a unique key"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "For each price list file",
+      "item": "For each price list file",
+      "kind": "foreach",
+      "mode": "orchestration",
+      "points": 3,
+      "note": "loop over files or values: move to ingestion or the scheduler"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load price list",
+      "item": "Price list file",
+      "kind": "file_source",
+      "mode": "ingest",
+      "points": 2,
+      "note": "file must be landed in a table by an ingestion step"
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load price list",
+      "item": "Convert types",
+      "kind": "convert",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Fact_Sales",
+      "task": "Load price list",
+      "item": "stg PriceList",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Fetch FX rates from API",
+      "item": "Fetch FX rates from API",
+      "kind": "script_task",
+      "mode": "manual",
+      "points": 8,
+      "note": "custom C#/VB code: port to Python or an orchestrator task; 66 lines of code"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Rebuild GL staging",
+      "item": "EXECUTE dbo.usp_RebuildGLStaging @PeriodKey = ?",
+      "kind": "sql_exec_proc",
+      "mode": "manual",
+      "points": 6,
+      "note": "stored procedure: its body is not in the package and must be assessed separately"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Load GL balances",
+      "item": "ERP GL entries",
+      "kind": "source_query",
+      "mode": "auto",
+      "points": 2,
+      "note": ""
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Load GL balances",
+      "item": "Apply allocation rules",
+      "kind": "script_component",
+      "mode": "manual",
+      "points": 8,
+      "note": "custom C#/VB code: port the logic by hand; 37 lines of code"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Load GL balances",
+      "item": "Sum by account and period",
+      "kind": "aggregate",
+      "mode": "auto",
+      "points": 2,
+      "note": ""
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Load GL balances",
+      "item": "FactGLBalance",
+      "kind": "destination",
+      "mode": "auto",
+      "points": 1,
+      "note": ""
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Flag closed periods",
+      "item": "UPDATE dw.DimPeriod SET IsClosed = 1 WHERE PeriodEnd < DATEADD(MONTH, ",
+      "kind": "sql_update",
+      "mode": "manual",
+      "points": 3,
+      "note": "in-place update: fold the rule into the model that builds the table"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Mail on completion",
+      "item": "Mail on completion",
+      "kind": "send_mail",
+      "mode": "orchestration",
+      "points": 0.5,
+      "note": "use scheduler alerting"
+    },
+    {
+      "package": "Master_Nightly",
+      "task": "Download partner files",
+      "item": "Download partner files",
+      "kind": "ftp",
+      "mode": "ingest",
+      "points": 2,
+      "note": "file transfer: move to an ingestion or scheduler task"
+    },
+    {
+      "package": "Master_Nightly",
+      "task": "Run Load_Dim_Customer",
+      "item": "Run Load_Dim_Customer",
+      "kind": "execute_package",
+      "mode": "orchestration",
+      "points": 0.5,
+      "note": "replaced by the dbt DAG and the scheduler; runs Load_Dim_Customer.dtsx"
+    },
+    {
+      "package": "Master_Nightly",
+      "task": "Run Load_Dim_Product",
+      "item": "Run Load_Dim_Product",
+      "kind": "execute_package",
+      "mode": "orchestration",
+      "points": 0.5,
+      "note": "replaced by the dbt DAG and the scheduler; runs Load_Dim_Product.dtsx"
+    },
+    {
+      "package": "Master_Nightly",
+      "task": "Run Load_Fact_Sales",
+      "item": "Run Load_Fact_Sales",
+      "kind": "execute_package",
+      "mode": "orchestration",
+      "points": 0.5,
+      "note": "replaced by the dbt DAG and the scheduler; runs Load_Fact_Sales.dtsx"
+    },
+    {
+      "package": "Master_Nightly",
+      "task": "Run Load_Finance_GL",
+      "item": "Run Load_Finance_GL",
+      "kind": "execute_package",
+      "mode": "orchestration",
+      "points": 0.5,
+      "note": "replaced by the dbt DAG and the scheduler; runs Load_Finance_GL.dtsx"
+    }
+  ],
+  "edges": [
+    {
+      "src": "ERP.dbo.Customer",
+      "dst": "DWH.stg.Customer",
+      "package": "Load_Dim_Customer",
+      "via": "Stage customers"
+    },
+    {
+      "src": "CRM.dbo.CustomerSegment",
+      "dst": "DWH.stg.CustomerSegment",
+      "package": "Load_Dim_Customer",
+      "via": "Stage CRM segments"
+    },
+    {
+      "src": "DWH.ref.Country",
+      "dst": "DWH.dw.DimCustomer",
+      "package": "Load_Dim_Customer",
+      "via": "Load DimCustomer"
+    },
+    {
+      "src": "DWH.stg.Customer",
+      "dst": "DWH.dw.DimCustomer",
+      "package": "Load_Dim_Customer",
+      "via": "Load DimCustomer"
+    },
+    {
+      "src": "DWH.stg.CustomerSegment",
+      "dst": "DWH.dw.DimCustomer",
+      "package": "Load_Dim_Customer",
+      "via": "Load DimCustomer"
+    },
+    {
+      "src": "ERP.dbo.Product",
+      "dst": "DWH.stg.Product",
+      "package": "Load_Dim_Product",
+      "via": "Stage products"
+    },
+    {
+      "src": "ERP.dbo.ProductCategory",
+      "dst": "DWH.stg.ProductCategory",
+      "package": "Load_Dim_Product",
+      "via": "Stage product categories"
+    },
+    {
+      "src": "DWH.stg.Product",
+      "dst": "DWH.dw.DimProduct",
+      "package": "Load_Dim_Product",
+      "via": "Insert new products"
+    },
+    {
+      "src": "DWH.stg.ProductCategory",
+      "dst": "DWH.dw.DimProduct",
+      "package": "Load_Dim_Product",
+      "via": "Insert new products"
+    },
+    {
+      "src": "DWH.dw.DimCustomer",
+      "dst": "DWH.dw.FactSales",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "DWH.dw.DimProduct",
+      "dst": "DWH.dw.FactSales",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "ERP.dbo.OrderHeader",
+      "dst": "DWH.dw.FactSales",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "ERP.dbo.OrderLine",
+      "dst": "DWH.dw.FactSales",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "DWH.dw.DimCustomer",
+      "dst": "files.export.ff_rejects",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "DWH.dw.DimProduct",
+      "dst": "files.export.ff_rejects",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "ERP.dbo.OrderHeader",
+      "dst": "files.export.ff_rejects",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "ERP.dbo.OrderLine",
+      "dst": "files.export.ff_rejects",
+      "package": "Load_Fact_Sales",
+      "via": "Load FactSales"
+    },
+    {
+      "src": "DWH.dw.FactSales",
+      "dst": "DWH.mart.SalesDaily",
+      "package": "Load_Fact_Sales",
+      "via": "Refresh daily sales mart"
+    },
+    {
+      "src": "files.landing.ff_price_list",
+      "dst": "DWH.stg.PriceList",
+      "package": "Load_Fact_Sales",
+      "via": "Load price list"
+    },
+    {
+      "src": "ERP.dbo.GLEntry",
+      "dst": "DWH.dw.FactGLBalance",
+      "package": "Load_Finance_GL",
+      "via": "Load GL balances"
+    }
+  ],
+  "waves": [
+    [
+      "Load_Dim_Customer",
+      "Load_Dim_Product",
+      "Load_Finance_GL"
+    ],
+    [
+      "Load_Fact_Sales"
+    ]
+  ],
+  "orchestrators": [
+    "Master_Nightly"
+  ],
+  "hotspots": [
+    {
+      "package": "Load_Finance_GL",
+      "task": "Fetch FX rates from API",
+      "item": "Fetch FX rates from API",
+      "kind": "script_task",
+      "mode": "manual",
+      "points": 8,
+      "note": "custom C#/VB code: port to Python or an orchestrator task; 66 lines of code"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Load GL balances",
+      "item": "Apply allocation rules",
+      "kind": "script_component",
+      "mode": "manual",
+      "points": 8,
+      "note": "custom C#/VB code: port the logic by hand; 37 lines of code"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Rebuild GL staging",
+      "item": "EXECUTE dbo.usp_RebuildGLStaging @PeriodKey = ?",
+      "kind": "sql_exec_proc",
+      "mode": "manual",
+      "points": 6,
+      "note": "stored procedure: its body is not in the package and must be assessed separately"
+    },
+    {
+      "package": "Load_Finance_GL",
+      "task": "Flag closed periods",
+      "item": "UPDATE dw.DimPeriod SET IsClosed = 1 WHERE PeriodEnd < DATEADD(MONTH, ",
+      "kind": "sql_update",
+      "mode": "manual",
+      "points": 3,
+      "note": "in-place update: fold the rule into the model that builds the table"
+    }
+  ],
+  "effort": {
+    "hours_per_point": {
+      "auto": 0.4,
+      "review": 0.9,
+      "manual": 2.5,
+      "ingest": 1.5,
+      "orchestration": 1.0,
+      "dropped": 0.1
+    },
+    "hours_per_package_fixed": 3.0,
+    "project_overhead_pct": 25,
+    "range_pct": 30,
+    "manual_baseline_hours_per_point": 2.5,
+    "hours_per_day": 8
+  },
+  "models": [
+    {
+      "name": "stg_customer",
+      "folder": "staging",
+      "package": "Load_Dim_Customer",
+      "task": "Stage customers",
+      "table": "DWH.stg.Customer",
+      "rank": 0,
+      "notes": []
+    },
+    {
+      "name": "stg_customer_segment",
+      "folder": "staging",
+      "package": "Load_Dim_Customer",
+      "task": "Stage CRM segments",
+      "table": "DWH.stg.CustomerSegment",
+      "rank": 0,
+      "notes": []
+    },
+    {
+      "name": "dim_customer",
+      "folder": "marts/core",
+      "package": "Load_Dim_Customer",
+      "task": "Load DimCustomer",
+      "table": "DWH.dw.DimCustomer",
+      "rank": 1,
+      "notes": [
+        "slowly changing dimension: history columns ['Segment', 'CountryName', 'Region'] are tracked by snapshot dim_customer_snapshot; this model holds current values. Decide whether consumers read the model or the snapshot",
+        "column CustomerKey is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of CustomerID; old integer keys will not match",
+        "column IsCurrent is read by other models: set to 1 because this model holds current rows only"
+      ]
+    },
+    {
+      "name": "stg_product",
+      "folder": "staging",
+      "package": "Load_Dim_Product",
+      "task": "Stage products",
+      "table": "DWH.stg.Product",
+      "rank": 0,
+      "notes": []
+    },
+    {
+      "name": "stg_product_category",
+      "folder": "staging",
+      "package": "Load_Dim_Product",
+      "task": "Stage product categories",
+      "table": "DWH.stg.ProductCategory",
+      "rank": 0,
+      "notes": []
+    },
+    {
+      "name": "dim_product",
+      "folder": "marts/core",
+      "package": "Load_Dim_Product",
+      "task": "Insert new products",
+      "table": "DWH.dw.DimProduct",
+      "rank": 1,
+      "notes": [
+        "'insert only new keys' (NOT EXISTS against the target) became an incremental model keyed on ProductCode; note that dbt will also update existing keys unless merge_update_columns is restricted",
+        "column ProductKey is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of ProductCode; old integer keys will not match"
+      ]
+    },
+    {
+      "name": "fct_sales",
+      "folder": "marts/core",
+      "package": "Load_Fact_Sales",
+      "task": "Load FactSales",
+      "table": "DWH.dw.FactSales",
+      "rank": 1,
+      "notes": []
+    },
+    {
+      "name": "sales_daily",
+      "folder": "marts/mart",
+      "package": "Load_Fact_Sales",
+      "task": "Refresh daily sales mart",
+      "table": "DWH.mart.SalesDaily",
+      "rank": 1,
+      "notes": [
+        "MERGE became an incremental model keyed on OrderDateKey, ProductKey; the source query is not yet filtered to changed rows"
+      ]
+    },
+    {
+      "name": "stg_price_list",
+      "folder": "staging",
+      "package": "Load_Fact_Sales",
+      "task": "Load price list",
+      "table": "DWH.stg.PriceList",
+      "rank": 1,
+      "notes": [
+        "'Price list file' reads a file: land it in a table with an ingestion step first (source ff_price_list)"
+      ]
+    },
+    {
+      "name": "fct_gl_balance",
+      "folder": "marts/core",
+      "package": "Load_Finance_GL",
+      "task": "Load GL balances",
+      "table": "DWH.dw.FactGLBalance",
+      "rank": 2,
+      "notes": [
+        "SSIS parameter(s) became dbt var(s) fct_gl_balance__param_1: set them or replace with an incremental filter",
+        "'Apply allocation rules' (script component, 37 lines) could not be converted: rows pass through unchanged until its logic is ported"
+      ]
+    }
+  ],
+  "crypto": [
+    {
+      "asset": "FTP_Partner",
+      "evidence": "ssis-config",
+      "kind": "FTP",
+      "endpoint": "ftp.partner.example:21",
+      "used_by": "Master_Nightly",
+      "data": "partner price files",
+      "confidential_years": 2,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "plaintext",
+      "priority": "P0",
+      "findings": "plain FTP: credentials and files cross the network unencrypted; move to SFTP/HTTPS now"
+    },
+    {
+      "asset": "SMTP_Ops",
+      "evidence": "ssis-config",
+      "kind": "SMTP",
+      "endpoint": "mail.corp.example",
+      "used_by": "Load_Finance_GL",
+      "data": "operational notifications",
+      "confidential_years": 1,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "plaintext",
+      "priority": "P0",
+      "findings": "SMTP without TLS"
+    },
+    {
+      "asset": "SRC_CRM",
+      "evidence": "ssis-config",
+      "kind": "ADO.NET",
+      "endpoint": "crm-sql02",
+      "used_by": "Load_Dim_Customer",
+      "data": "customer segments (personal data)",
+      "confidential_years": 10,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "plaintext",
+      "priority": "P0",
+      "findings": "encryption not requested by the client: traffic is plaintext unless the server forces TLS; SQL login (password supplied by package configuration): check where it is stored"
+    },
+    {
+      "asset": "SRC_ERP",
+      "evidence": "ssis-config",
+      "kind": "OLEDB",
+      "endpoint": "erp-sql01",
+      "used_by": "Load_Dim_Customer, Load_Dim_Product, Load_Fact_Sales, Load_Finance_GL",
+      "data": "customer and order data",
+      "confidential_years": 10,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "plaintext",
+      "priority": "P0",
+      "findings": "encryption not requested by the client: traffic is plaintext unless the server forces TLS; deprecated driver SQLNCLI11.1: no TDS 8.0, so no TLS 1.3 and no route to post-quantum key exchange; replace the driver first"
+    },
+    {
+      "asset": "DWH",
+      "evidence": "ssis-config",
+      "kind": "OLEDB",
+      "endpoint": "dwh-sql01",
+      "used_by": "Load_Dim_Customer, Load_Dim_Product, Load_Fact_Sales, Load_Finance_GL",
+      "data": "warehouse incl. finance",
+      "confidential_years": 15,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "classical-key-exchange",
+      "priority": "P1",
+      "findings": "TLS is on, but without Encrypt=Strict SQL Server uses TDS 7.x, which stops at TLS 1.2; hybrid post-quantum key exchange needs TLS 1.3 (Encrypt=Strict, SQL Server 2022 or later, current driver)"
+    },
+    {
+      "asset": "FF_PriceList",
+      "evidence": "ssis-config",
+      "kind": "FLATFILE",
+      "endpoint": "",
+      "used_by": "Load_Fact_Sales",
+      "data": "",
+      "confidential_years": null,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "not-network",
+      "priority": "n/a",
+      "findings": "local or share file: check disk/share encryption and who can read it"
+    },
+    {
+      "asset": "FF_Rejects",
+      "evidence": "ssis-config",
+      "kind": "FLATFILE",
+      "endpoint": "",
+      "used_by": "Load_Fact_Sales",
+      "data": "",
+      "confidential_years": null,
+      "protocol": "",
+      "key_exchange": "",
+      "certificate": "",
+      "expires": "",
+      "exposure": "not-network",
+      "priority": "n/a",
+      "findings": "local or share file: check disk/share encryption and who can read it"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+# Effort assumptions. These are starting values, not measurements:
+# calibrate them against the first two or three real migrations.
+hours_per_point:
+  auto: 0.4          # generated and expected to work: review, run, reconcile
+  review: 0.9        # generated, but a person must check the business logic
+  manual: 2.5        # custom code or procedures: rewrite by hand
+  ingest: 1.5        # file and FTP handling moved to an ingestion tool
+  orchestration: 1.0 # loops, mails, package calls moved to the scheduler
+  dropped: 0.1       # not needed any more, only confirmed
+hours_per_package_fixed: 3.0   # reconciliation testing and deployment per package
+project_overhead_pct: 25       # environments, cutover, project management
+range_pct: 30                  # width of the low-high range
+manual_baseline_hours_per_point: 2.5   # what a rewrite by hand would cost
+hours_per_day: 8

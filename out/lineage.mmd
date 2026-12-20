@@ -1,0 +1,49 @@
+flowchart LR
+  subgraph CRM[CRM]
+    CRM_dbo_CustomerSegment["dbo.CustomerSegment"]
+  end
+  subgraph DWH[DWH]
+    DWH_dw_DimCustomer["dw.DimCustomer"]
+    DWH_dw_DimProduct["dw.DimProduct"]
+    DWH_dw_FactGLBalance["dw.FactGLBalance"]
+    DWH_dw_FactSales["dw.FactSales"]
+    DWH_mart_SalesDaily["mart.SalesDaily"]
+    DWH_ref_Country["ref.Country"]
+    DWH_stg_Customer["stg.Customer"]
+    DWH_stg_CustomerSegment["stg.CustomerSegment"]
+    DWH_stg_PriceList["stg.PriceList"]
+    DWH_stg_Product["stg.Product"]
+    DWH_stg_ProductCategory["stg.ProductCategory"]
+  end
+  subgraph ERP[ERP]
+    ERP_dbo_Customer["dbo.Customer"]
+    ERP_dbo_GLEntry["dbo.GLEntry"]
+    ERP_dbo_OrderHeader["dbo.OrderHeader"]
+    ERP_dbo_OrderLine["dbo.OrderLine"]
+    ERP_dbo_Product["dbo.Product"]
+    ERP_dbo_ProductCategory["dbo.ProductCategory"]
+  end
+  subgraph files[files]
+    files_export_ff_rejects["export.ff_rejects"]
+    files_landing_ff_price_list["landing.ff_price_list"]
+  end
+  ERP_dbo_Customer --> DWH_stg_Customer
+  CRM_dbo_CustomerSegment --> DWH_stg_CustomerSegment
+  DWH_ref_Country --> DWH_dw_DimCustomer
+  DWH_stg_Customer --> DWH_dw_DimCustomer
+  DWH_stg_CustomerSegment --> DWH_dw_DimCustomer
+  ERP_dbo_Product --> DWH_stg_Product
+  ERP_dbo_ProductCategory --> DWH_stg_ProductCategory
+  DWH_stg_Product --> DWH_dw_DimProduct
+  DWH_stg_ProductCategory --> DWH_dw_DimProduct
+  DWH_dw_DimCustomer --> DWH_dw_FactSales
+  DWH_dw_DimProduct --> DWH_dw_FactSales
+  ERP_dbo_OrderHeader --> DWH_dw_FactSales
+  ERP_dbo_OrderLine --> DWH_dw_FactSales
+  DWH_dw_DimCustomer --> files_export_ff_rejects
+  DWH_dw_DimProduct --> files_export_ff_rejects
+  ERP_dbo_OrderHeader --> files_export_ff_rejects
+  ERP_dbo_OrderLine --> files_export_ff_rejects
+  DWH_dw_FactSales --> DWH_mart_SalesDaily
+  files_landing_ff_price_list --> DWH_stg_PriceList
+  ERP_dbo_GLEntry --> DWH_dw_FactGLBalance

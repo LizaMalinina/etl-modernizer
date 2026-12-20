@@ -1,0 +1,19 @@
+[project]
+name = "etl-modernizer"
+version = "0.1.0"
+description = "Assess an SSIS estate, draft its dbt replacement, and inventory the data platform's cryptographic dependencies."
+requires-python = ">=3.10"
+dependencies = ["sqlglot>=25", "pyyaml", "jinja2", "cryptography>=42"]
+
+[project.optional-dependencies]
+demo = ["dbt-core", "dbt-duckdb", "duckdb", "pytest"]
+
+[project.scripts]
+modernizer = "modernizer.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

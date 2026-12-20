@@ -1,0 +1,8 @@
+priority,asset,kind,endpoint,used_by,data,confidential_years,exposure,protocol,key_exchange,certificate,expires,evidence,findings
+P0,FTP_Partner,FTP,ftp.partner.example:21,Master_Nightly,partner price files,2,plaintext,,,,,ssis-config,plain FTP: credentials and files cross the network unencrypted; move to SFTP/HTTPS now
+P0,SMTP_Ops,SMTP,mail.corp.example,Load_Finance_GL,operational notifications,1,plaintext,,,,,ssis-config,SMTP without TLS
+P0,SRC_CRM,ADO.NET,crm-sql02,Load_Dim_Customer,customer segments (personal data),10,plaintext,,,,,ssis-config,encryption not requested by the client: traffic is plaintext unless the server forces TLS; SQL login (password supplied by package configuration): check where it is stored
+P0,SRC_ERP,OLEDB,erp-sql01,"Load_Dim_Customer, Load_Dim_Product, Load_Fact_Sales, Load_Finance_GL",customer and order data,10,plaintext,,,,,ssis-config,"encryption not requested by the client: traffic is plaintext unless the server forces TLS; deprecated driver SQLNCLI11.1: no TDS 8.0, so no TLS 1.3 and no route to post-quantum key exchange; replace the driver first"
+P1,DWH,OLEDB,dwh-sql01,"Load_Dim_Customer, Load_Dim_Product, Load_Fact_Sales, Load_Finance_GL",warehouse incl. finance,15,classical-key-exchange,,,,,ssis-config,"TLS is on, but without Encrypt=Strict SQL Server uses TDS 7.x, which stops at TLS 1.2; hybrid post-quantum key exchange needs TLS 1.3 (Encrypt=Strict, SQL Server 2022 or later, current driver)"
+n/a,FF_PriceList,FLATFILE,,Load_Fact_Sales,,,not-network,,,,,ssis-config,local or share file: check disk/share encryption and who can read it
+n/a,FF_Rejects,FLATFILE,,Load_Fact_Sales,,,not-network,,,,,ssis-config,local or share file: check disk/share encryption and who can read it

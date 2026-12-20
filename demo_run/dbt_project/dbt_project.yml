@@ -1,0 +1,20 @@
+name: modernized
+version: 0.1.0
+config-version: 2
+profile: modernized
+model-paths:
+- models
+snapshot-paths:
+- snapshots
+test-paths:
+- tests
+flags:
+  send_anonymous_usage_stats: false
+vars:
+  fct_gl_balance__param_1: null
+models:
+  modernized:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

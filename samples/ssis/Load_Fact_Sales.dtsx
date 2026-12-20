@@ -1,0 +1,116 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" DTS:CreationName="Microsoft.Package" DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="Load_Fact_Sales" DTS:DTSID="{568FFB08-2410-17E2-5F39-8F4093FB485B}" DTS:LastModifiedProductVersion="15.0.2000.180" DTS:VersionBuild="42">
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[SRC_ERP]" DTS:CreationName="OLEDB" DTS:DTSID="{DD6D6D25-EE3F-7737-0DC5-7680D379459A}" DTS:ObjectName="SRC_ERP">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=erp-sql01;Initial Catalog=ERP;Provider=SQLNCLI11.1;Integrated Security=SSPI;Auto Translate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[DWH]" DTS:CreationName="OLEDB" DTS:DTSID="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" DTS:ObjectName="DWH">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=dwh-sql01;Initial Catalog=DWH;Provider=MSOLEDBSQL19.1;Integrated Security=SSPI;Use Encryption for Data=Mandatory;Trust Server Certificate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[FF_PriceList]" DTS:CreationName="FLATFILE" DTS:DTSID="{B7C3C462-FFAF-0D28-56C6-80D48ECC01DD}" DTS:ObjectName="FF_PriceList">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="D:\Import\PriceList_current.csv" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[FF_Rejects]" DTS:CreationName="FLATFILE" DTS:DTSID="{0ECB8220-87FF-612D-AEF1-8B7567D4C0BD}" DTS:ObjectName="FF_Rejects">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="D:\Export\Rejects\FactSales_rejects.csv" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Executables>
+    <DTS:Executable DTS:refId="Package\Load FactSales" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Load FactSales">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Load FactSales\ERP order lines" componentClassID="Microsoft.OLEDBSource" name="ERP order lines">
+            <properties><property name="AccessMode" dataType="System.String">2</property><property name="SqlCommand" dataType="System.String">SELECT h.OrderID, l.LineNumber, h.OrderDate, h.CustomerID, l.ProductCode, l.Qty, l.UnitPrice, l.DiscountPct,
+       ISNULL(h.CurrencyCode, 'EUR') AS CurrencyCode
+FROM dbo.OrderHeader h
+INNER JOIN dbo.OrderLine l ON l.OrderID = h.OrderID
+WHERE h.OrderDate &gt;= DATEADD(day, -7, GETDATE())</property></properties>
+            <connections><connection refId="Package\Load FactSales\ERP order lines.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[SRC_ERP]" connectionManagerRefId="Package.ConnectionManagers[SRC_ERP]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Load FactSales\ERP order lines.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[OrderID]" name="OrderID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[LineNumber]" name="LineNumber" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[OrderDate]" name="OrderDate" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[CustomerID]" name="CustomerID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[ProductCode]" name="ProductCode" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[Qty]" name="Qty" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[UnitPrice]" name="UnitPrice" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[DiscountPct]" name="DiscountPct" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load FactSales\ERP order lines.Outputs[Output].Columns[CurrencyCode]" name="CurrencyCode" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load FactSales\Lookup customer key" componentClassID="Microsoft.Lookup" name="Lookup customer key">
+            <properties><property name="SqlCommand" dataType="System.String">SELECT CustomerKey, CustomerID FROM dw.DimCustomer WHERE IsCurrent = 1</property><property name="NoMatchBehavior" dataType="System.String">1</property></properties>
+            <connections><connection refId="Package\Load FactSales\Lookup customer key.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load FactSales\Lookup customer key.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load FactSales\Lookup customer key.Inputs[Input].Columns[CustomerID]" cachedName="CustomerID" lineageId="upstream.Columns[CustomerID]"><properties><property name="JoinToReferenceColumn" dataType="System.String">CustomerID</property></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load FactSales\Lookup customer key.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load FactSales\Lookup customer key.Outputs[Output].Columns[CustomerKey]" name="CustomerKey" dataType="i4"><properties><property name="CopyFromReferenceColumn" dataType="System.String">CustomerKey</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load FactSales\Lookup product key" componentClassID="Microsoft.Lookup" name="Lookup product key">
+            <properties><property name="SqlCommand" dataType="System.String">SELECT ProductKey, ProductCode FROM dw.DimProduct</property><property name="NoMatchBehavior" dataType="System.String">1</property></properties>
+            <connections><connection refId="Package\Load FactSales\Lookup product key.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load FactSales\Lookup product key.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load FactSales\Lookup product key.Inputs[Input].Columns[ProductCode]" cachedName="ProductCode" lineageId="upstream.Columns[ProductCode]"><properties><property name="JoinToReferenceColumn" dataType="System.String">ProductCode</property></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load FactSales\Lookup product key.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load FactSales\Lookup product key.Outputs[Output].Columns[ProductKey]" name="ProductKey" dataType="i4"><properties><property name="CopyFromReferenceColumn" dataType="System.String">ProductKey</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load FactSales\Amounts" componentClassID="Microsoft.DerivedColumn" name="Amounts">
+            <properties></properties>
+            <inputs><input refId="Package\Load FactSales\Amounts.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load FactSales\Amounts.Inputs[Input].Columns[Qty]" cachedName="Qty" lineageId="upstream.Columns[Qty]"><properties></properties></inputColumn><inputColumn refId="Package\Load FactSales\Amounts.Inputs[Input].Columns[UnitPrice]" cachedName="UnitPrice" lineageId="upstream.Columns[UnitPrice]"><properties></properties></inputColumn><inputColumn refId="Package\Load FactSales\Amounts.Inputs[Input].Columns[DiscountPct]" cachedName="DiscountPct" lineageId="upstream.Columns[DiscountPct]"><properties></properties></inputColumn><inputColumn refId="Package\Load FactSales\Amounts.Inputs[Input].Columns[OrderDate]" cachedName="OrderDate" lineageId="upstream.Columns[OrderDate]"><properties></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load FactSales\Amounts.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load FactSales\Amounts.Outputs[Output].Columns[NetAmount]" name="NetAmount" dataType="numeric"><properties><property name="FriendlyExpression" dataType="System.String">Qty * UnitPrice * (1 - DiscountPct / 100)</property></properties></outputColumn><outputColumn refId="Package\Load FactSales\Amounts.Outputs[Output].Columns[OrderDateKey]" name="OrderDateKey" dataType="i4"><properties><property name="FriendlyExpression" dataType="System.String">(DT_I4)(YEAR(OrderDate) * 10000 + MONTH(OrderDate) * 100 + DAY(OrderDate))</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load FactSales\Valid rows" componentClassID="Microsoft.ConditionalSplit" name="Valid rows">
+            <properties></properties>
+            <inputs><input refId="Package\Load FactSales\Valid rows.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load FactSales\Valid rows.Inputs[Input].Columns[CustomerKey]" cachedName="CustomerKey" lineageId="upstream.Columns[CustomerKey]"><properties></properties></inputColumn><inputColumn refId="Package\Load FactSales\Valid rows.Inputs[Input].Columns[ProductKey]" cachedName="ProductKey" lineageId="upstream.Columns[ProductKey]"><properties></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load FactSales\Valid rows.Outputs[Rejects]" name="Rejects"><properties><property name="FriendlyExpression" dataType="System.String">ISNULL(CustomerKey) || ISNULL(ProductKey)</property><property name="EvaluationOrder" dataType="System.String">0</property></properties><outputColumns></outputColumns></output><output refId="Package\Load FactSales\Valid rows.Outputs[Valid]" name="Valid"><properties><property name="IsDefaultOut" dataType="System.String">true</property></properties><outputColumns></outputColumns></output></outputs></component>
+            <component refId="Package\Load FactSales\FactSales" componentClassID="Microsoft.OLEDBDestination" name="FactSales">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[dw].[FactSales]</property></properties>
+            <connections><connection refId="Package\Load FactSales\FactSales.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load FactSales\FactSales.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load FactSales\FactSales.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+            <component refId="Package\Load FactSales\Reject file" componentClassID="Microsoft.FlatFileDestination" name="Reject file">
+            <properties></properties>
+            <connections><connection refId="Package\Load FactSales\Reject file.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[FF_Rejects]" connectionManagerRefId="Package.ConnectionManagers[FF_Rejects]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load FactSales\Reject file.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load FactSales\Reject file.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Load FactSales.Paths[ERP order lines to Lookup customer key]" name="Output" startId="Package\Load FactSales\ERP order lines.Outputs[Output]" endId="Package\Load FactSales\Lookup customer key.Inputs[Input]" />
+            <path refId="Package\Load FactSales.Paths[Lookup customer key to Lookup product key]" name="Output" startId="Package\Load FactSales\Lookup customer key.Outputs[Output]" endId="Package\Load FactSales\Lookup product key.Inputs[Input]" />
+            <path refId="Package\Load FactSales.Paths[Lookup product key to Amounts]" name="Output" startId="Package\Load FactSales\Lookup product key.Outputs[Output]" endId="Package\Load FactSales\Amounts.Inputs[Input]" />
+            <path refId="Package\Load FactSales.Paths[Amounts to Valid rows]" name="Output" startId="Package\Load FactSales\Amounts.Outputs[Output]" endId="Package\Load FactSales\Valid rows.Inputs[Input]" />
+            <path refId="Package\Load FactSales.Paths[Valid rows to FactSales]" name="Valid" startId="Package\Load FactSales\Valid rows.Outputs[Valid]" endId="Package\Load FactSales\FactSales.Inputs[Input]" />
+            <path refId="Package\Load FactSales.Paths[Valid rows to Reject file]" name="Rejects" startId="Package\Load FactSales\Valid rows.Outputs[Rejects]" endId="Package\Load FactSales\Reject file.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Refresh daily sales mart" DTS:CreationName="Microsoft.ExecuteSQLTask" DTS:ExecutableType="Microsoft.ExecuteSQLTask" DTS:ObjectName="Refresh daily sales mart">
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" SQLTask:Connection="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" SQLTask:SqlStatementSource="MERGE mart.SalesDaily AS t&#10;USING (SELECT OrderDateKey, ProductKey, SUM(Qty) AS Qty, SUM(NetAmount) AS NetAmount&#10;       FROM dw.FactSales GROUP BY OrderDateKey, ProductKey) AS s&#10;ON t.OrderDateKey = s.OrderDateKey AND t.ProductKey = s.ProductKey&#10;WHEN MATCHED THEN UPDATE SET t.Qty = s.Qty, t.NetAmount = s.NetAmount&#10;WHEN NOT MATCHED THEN INSERT (OrderDateKey, ProductKey, Qty, NetAmount) VALUES (s.OrderDateKey, s.ProductKey, s.Qty, s.NetAmount);" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\For each price list file" DTS:CreationName="STOCK:FOREACHLOOP" DTS:ExecutableType="STOCK:FOREACHLOOP" DTS:ObjectName="For each price list file">
+      <DTS:Executables>
+    <DTS:Executable DTS:refId="Package\For each price list file\Load price list" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Load price list">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Load price list\Price list file" componentClassID="Microsoft.FlatFileSource" name="Price list file">
+            <properties></properties>
+            <connections><connection refId="Package\Load price list\Price list file.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[FF_PriceList]" connectionManagerRefId="Package.ConnectionManagers[FF_PriceList]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Load price list\Price list file.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load price list\Price list file.Outputs[Output].Columns[ProductCode]" name="ProductCode" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load price list\Price list file.Outputs[Output].Columns[Price]" name="Price" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load price list\Price list file.Outputs[Output].Columns[ValidFrom]" name="ValidFrom" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load price list\Convert types" componentClassID="Microsoft.DataConvert" name="Convert types">
+            <properties></properties>
+            <inputs><input refId="Package\Load price list\Convert types.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load price list\Convert types.Inputs[Input].Columns[Price]" cachedName="Price" lineageId="upstream.Columns[Price]"><properties></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load price list\Convert types.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load price list\Convert types.Outputs[Output].Columns[PriceNum]" name="PriceNum" dataType="numeric"><properties><property name="SourceInputColumnLineageID" dataType="System.String">#{Package\Load price list\Convert types.Inputs[Input].Columns[Price]}</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load price list\stg PriceList" componentClassID="Microsoft.OLEDBDestination" name="stg PriceList">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[stg].[PriceList]</property></properties>
+            <connections><connection refId="Package\Load price list\stg PriceList.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load price list\stg PriceList.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load price list\stg PriceList.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Load price list.Paths[Price list file to Convert types]" name="Output" startId="Package\Load price list\Price list file.Outputs[Output]" endId="Package\Load price list\Convert types.Inputs[Input]" />
+            <path refId="Package\Load price list.Paths[Convert types to stg PriceList]" name="Output" startId="Package\Load price list\Convert types.Outputs[Output]" endId="Package\Load price list\stg PriceList.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+      </DTS:Executables>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 1]" DTS:From="Package\Load FactSales" DTS:To="Package\Refresh daily sales mart" DTS:ObjectName="Constraint 1" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

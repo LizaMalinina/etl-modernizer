@@ -1,0 +1,383 @@
+"""Generate a draft dbt project from the assessed SSIS estate."""
+from __future__ import annotations
+
+import re
+import textwrap
+from collections import defaultdict
+from pathlib import Path
+
+import sqlglot
+import yaml
+from sqlglot import exp
+
+from . import sqlx
+from .assess import catalog_of, comp_tables, WEIGHTS
+
+AGG = {"1": "count({c})", "2": "count(*)", "3": "count(distinct {c})", "4": "sum({c})", "5": "avg({c})", "6": "min({c})", "7": "max({c})"}
+DTYPES = {"i1": "smallint", "i2": "smallint", "i4": "int", "i8": "bigint", "r4": "float", "r8": "float", "numeric": "numeric(18,4)",
+          "cy": "numeric(19,4)", "bool": "boolean", "dbDate": "date", "dbTimeStamp": "timestamp", "date": "timestamp"}
+RANK = {"auto": 0, "dropped": 0, "ingest": 1, "orchestration": 1, "review": 1, "manual": 2}
+STATUS = {0: "AUTO", 1: "REVIEW", 2: "MANUAL WORK NEEDED"}
+
+
+def ind(s, n=4):
+    return textwrap.indent(s, " " * n)
+
+
+class Generator:
+    def __init__(self, packages, result, dialect="fabric"):
+        self.pk = {p.name: p for p in packages}
+        self.result = result
+        self.dialect = dialect
+        self.by_table = {}
+        for w in result["writers"]:
+            self.by_table.setdefault(w.table, w)
+        self.sources = {}
+        self.required = defaultdict(set)
+        self.models, self.snapshots, self.tests, self.vars = [], [], [], {}
+
+    # ------------------------------------------------------------ resolving
+    def resolve(self, tid, me=None):
+        w = self.by_table.get(tid)
+        if w is not None:
+            return "{{ this }}" if w.model == me else "{{ ref('%s') }}" % w.model
+        cat, schema, name = tid.split(".", 2)
+        if cat == "files":
+            sname, db = "landing", None
+        else:
+            sname, db = f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat
+        s = self.sources.setdefault(sname, {"database": db, "schema": schema, "tables": set()})
+        s["tables"].add(name)
+        return "{{ source('%s', '%s') }}" % (sname, name)
+
+    def conv(self, sql, cat, me, notes):
+        """T-SQL (text or AST) -> target SQL with refs; records columns other models must provide."""
+        try:
+            tree = sqlglot.parse_one(sql, read="tsql") if isinstance(sql, str) else sql
+            for tname, cols in sqlx.columns_by_table(tree).items():
+                w = self.by_table.get(f"{cat}.{tname}")
+                if w is not None and w.model != me:
+                    self.required[w.model] |= cols
+        except Exception:
+            tree = sql
+        out, n, params = sqlx.to_dbt_sql(tree, lambda t: self.resolve(f"{cat}.{t}", me), self.dialect, param_prefix=me)
+        notes += n
+        for p in params:
+            self.vars[p] = None
+        return out, tree
+
+    # ------------------------------------------------------------ data flows
+    def build_flow(self, pkg, task, end_ref, end_out, me):
+        """Return (ctes, last_cte, cols, notes, tests, rank, extras) for the chain ending at end_ref."""
+        df = task.dataflow
+        ctes, notes, tests, extras = [], [], [], {}
+        names, cols_of, rank = {}, {}, [0]
+        used = set()
+
+        def uniq(n):
+            base, i = n, 2
+            while n in used:
+                n, i = f"{base}_{i}", i + 1
+            used.add(n)
+            return n
+
+        def add(key, name, sql, cols):
+            n = uniq(sqlx.snake(name))
+            ctes.append((n, sql))
+            names[key], cols_of[n] = n, cols
+            return n
+
+        def build(ref, out=None):
+            c = df.components[ref]
+            key = (ref, out if c.kind == "split" else None)
+            if key in names:
+                return names[key]
+            ups = [build(a, o) for a, o in df.upstream(ref)]
+            prev = ups[0] if ups else None
+            pcols = cols_of.get(prev)
+            wkey = c.kind if c.kind != "source" else ("source_query" if c.props.get("SqlCommand") else "source_table")
+            rank[0] = max(rank[0], RANK[WEIGHTS.get(wkey, WEIGHTS["unknown"])[1]])
+            cat = catalog_of(pkg.connections.get(c.connection))
+            if c.kind == "source":
+                if c.props.get("SqlCommand"):
+                    sql, tree = self.conv(c.props["SqlCommand"], cat, me, notes)
+                    cols = sqlx.select_columns(tree) if not isinstance(tree, str) else None
+                else:
+                    tid = comp_tables(pkg, c)[0]
+                    cols = [x[0] for o in c.outputs for x in o.columns] or None
+                    sql = f"select {', '.join(cols) if cols else '*'}\nfrom {self.resolve(tid, me)}"
+                return add(key, c.name, sql, cols)
+            if c.kind == "file_source":
+                tid = comp_tables(pkg, c)[0]
+                notes.append(f"'{c.name}' reads a file: land it in a table with an ingestion step first (source {tid.split('.')[-1]})")
+                cols = [x[0] for o in c.outputs for x in o.columns] or None
+                return add(key, c.name, f"select *\nfrom {self.resolve(tid, me)}", cols)
+            if prev is None:
+                notes.append(f"'{c.name}' has no upstream path that could be followed")
+                return add(key, c.name, "select 1 as todo_missing_input", None)
+            if c.kind in ("sort", "multicast", "rowcount"):
+                names[key] = prev
+                return prev
+            if c.kind == "derived":
+                exprs, new = [], []
+                for o in c.outputs:
+                    for name, _dt, p in o.columns:
+                        raw = p.get("FriendlyExpression") or p.get("Expression") or "null"
+                        s, ok = sqlx.translate_expr(raw, self.dialect)
+                        if not ok:
+                            notes.append(f"expression for {name} was only partly translated: {raw}")
+                            rank[0] = 2
+                        exprs.append(f"{s} as {name}")
+                        new.append(name)
+                return add(key, c.name, "select\n    *,\n" + ind(",\n".join(exprs)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
+            if c.kind == "lookup":
+                joins = [(n, p["JoinToReferenceColumn"]) for n, p in c.in_cols if p.get("JoinToReferenceColumn")]
+                copies = [(n, p.get("CopyFromReferenceColumn", n)) for o in c.outputs for n, _dt, p in o.columns]
+                if c.props.get("SqlCommand"):
+                    rsql, _ = self.conv(c.props["SqlCommand"], cat, me, notes)
+                    ref_sql = "(\n" + ind(rsql) + "\n)"
+                else:
+                    ref_sql = self.resolve(comp_tables(pkg, c)[0], me)
+                rt = comp_tables(pkg, c)
+                if len(rt) == 1 and rt[0] in self.by_table and len(joins) == 1:
+                    tests.append((joins[0][0], {"relationships": {"arguments": {"to": "ref('%s')" % self.by_table[rt[0]].model, "field": joins[0][1]}, "config": {"severity": "warn"}}}))
+                if not joins:
+                    notes.append(f"lookup '{c.name}': join columns not found in the package")
+                    rank[0] = 2
+                on = " and ".join(f"p.{a} = r.{b}" for a, b in joins) or "1 = 1 /* TODO join keys */"
+                sel = "".join(f",\n    r.{b} as {a}" for a, b in copies)
+                sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
+                return add(key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
+            if c.kind == "split":
+                conds = []
+                for o in c.outputs:
+                    raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
+                    if raw:
+                        s, ok = sqlx.translate_expr(raw, self.dialect)
+                        if not ok:
+                            rank[0] = 2
+                            notes.append(f"split condition '{o.name}' was only partly translated: {raw}")
+                        conds.append((o.name, s))
+                mine = dict(conds).get(out)
+                where = mine if mine else ("not (" + " or ".join(f"coalesce({s}, false)" if self.dialect not in ("tsql", "fabric") else s for _n, s in conds) + ")" if conds else "1 = 1")
+                return add(key, f"{c.name} {out or ''}", f"select *\nfrom {prev}\nwhere {where}", pcols)
+            if c.kind == "aggregate":
+                groups, aggs = [], []
+                for o in c.outputs:
+                    for name, _dt, p in o.columns:
+                        m = re.search(r"Columns\[(.+?)\]\}?$", p.get("AggregationColumnId", ""))
+                        src = m.group(1) if m else name
+                        t = str(p.get("AggregationType", "0"))
+                        if t == "0":
+                            groups.append((src, name))
+                        else:
+                            aggs.append(AGG.get(t, "sum({c})").format(c=src) + f" as {name}")
+                sel = [f"{s} as {n}" if s != n else s for s, n in groups] + aggs
+                sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {prev}" + ("\ngroup by " + ", ".join(s for s, _ in groups) if groups else "")
+                return add(key, c.name, sql, [n for _s, n in groups] + [a.rsplit(" as ", 1)[1] for a in aggs])
+            if c.kind == "convert":
+                ex, new = [], []
+                for o in c.outputs:
+                    for name, dt, p in o.columns:
+                        m = re.search(r"Columns\[(.+?)\]\}?$", p.get("SourceInputColumnLineageID", ""))
+                        ex.append(f"cast({m.group(1) if m else name} as {DTYPES.get(dt, 'varchar')}) as {name}")
+                        new.append(name)
+                return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
+            if c.kind == "union":
+                return add(key, c.name, "\nunion all\n".join(f"select * from {u}" for u in ups), pcols)
+            if c.kind == "merge_join":
+                jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
+                notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
+                other = ups[1] if len(ups) > 1 else prev
+                return add(key, c.name, f"select a.*, b.*\nfrom {prev} as a\n{jt} join {other} as b\n    on 1 = 1 /* TODO join keys */", None)
+            if c.kind == "scd":
+                kinds = defaultdict(list)
+                for n, p in c.in_cols:
+                    kinds[str(p.get("ColumnType", ""))].append(n)
+                extras["scd"] = {"key": kinds["1"], "type1": kinds["2"], "type2": kinds["3"], "fixed": kinds["4"]}
+                for k in kinds["1"]:
+                    tests.append((k, "unique"))
+                    tests.append((k, "not_null"))
+                notes.append(f"slowly changing dimension: history columns {kinds['3']} are tracked by snapshot {me}_snapshot; "
+                             f"this model holds current values. Decide whether consumers read the model or the snapshot")
+                names[key] = prev
+                return prev
+            # script component, oledb command, unknown
+            n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
+            notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
+            return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect *\nfrom {prev}", pcols)
+
+        last = build(end_ref, end_out)
+        return ctes, last, cols_of.get(last), notes, tests, rank[0], extras
+
+    # ------------------------------------------------------------ models
+    def run(self):
+        for w in self.result["writers"]:
+            pkg = self.pk[w.package]
+            task = next(t for t in pkg.tasks if t.name == w.task)
+            m = {"name": w.model, "folder": w.folder, "package": w.package, "task": w.task, "table": w.table,
+                 "config": {"materialized": "view" if w.folder == "staging" else "table"}, "tests": [], "notes": [], "extras": {}}
+            if w.kind == "dataflow":
+                up = task.dataflow.upstream(w.comp_ref)
+                a, o = up[0] if up else (None, None)
+                if a is None:
+                    continue
+                ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
+                m.update(ctes=ctes, last=last, cols=cols, notes=notes, tests=tests, rank=rank, extras=extras)
+                if "scd" in extras and extras["scd"]["key"]:
+                    m["key"] = extras["scd"]["key"]
+                    self.snapshots.append((w.model, extras["scd"]))
+            else:
+                cat = catalog_of(pkg.connections.get(task.connection))
+                self._sql_model(m, w, cat)
+            self.models.append(m)
+        # rejected-row exports become warn-level singular tests
+        for pkg in self.pk.values():
+            for t in pkg.tasks:
+                if not t.dataflow:
+                    continue
+                for c in t.dataflow.components.values():
+                    if c.kind == "file_destination":
+                        for a, o in t.dataflow.upstream(c.ref):
+                            name = "assert_no_" + sqlx.snake(f"{t.name} {o}")
+                            ctes, last, _c, _n, _t, _r, _e = self.build_flow(pkg, t, a, o, name)
+                            self.tests.append((name, pkg.name, t.name, c.name, ctes, last))
+        self._fill_gaps()
+        return self
+
+    def _sql_model(self, m, w, cat):
+        s = w.stmt
+        notes, key = [], []
+        if w.kind == "merge":
+            using = s.args["using"]
+            sel = using.this if isinstance(using, exp.Subquery) else exp.select("*").from_(using)
+            tgt_alias = s.this.alias_or_name
+            for eq in s.args["on"].find_all(exp.EQ):
+                for side in (eq.left, eq.right):
+                    if isinstance(side, exp.Column) and side.table == tgt_alias:
+                        key.append(side.name)
+            m["config"] = {"materialized": "incremental", "unique_key": key or None}
+            notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
+        else:
+            sel = s.expression.copy()
+            tcols = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else []
+            first = sel if isinstance(sel, exp.Select) else sel.find(exp.Select)
+            if tcols and len(tcols) == len(first.expressions):
+                first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols)])
+            # insert-only-new-keys pattern: NOT EXISTS (select .. from <target> where target.k = src.k)
+            where = first.args.get("where")
+            tgt_name = w.table.split(".", 1)[1]
+            if where is not None:
+                parts = list(where.this.flatten()) if isinstance(where.this, exp.And) else [where.this]
+                keep = []
+                for p in parts:
+                    ex = p.this if isinstance(p, exp.Not) and isinstance(p.this, exp.Exists) else None
+                    sub_t = ex.this.find(exp.Table) if ex is not None else None
+                    if sub_t is not None and f"{sub_t.db or 'dbo'}.{sub_t.name}" == tgt_name:
+                        alias = sub_t.alias or sub_t.name
+                        key += [c.name for eq in ex.this.find_all(exp.EQ) for c in (eq.left, eq.right) if isinstance(c, exp.Column) and c.table == alias]
+                    else:
+                        keep.append(p)
+                if key:
+                    first.set("where", exp.Where(this=exp.and_(*keep)) if keep else None)
+                    m["config"] = {"materialized": "incremental", "unique_key": key}
+                    notes.append(f"'insert only new keys' (NOT EXISTS against the target) became an incremental model keyed on {', '.join(key)}; "
+                                 "note that dbt will also update existing keys unless merge_update_columns is restricted")
+            if not key:
+                notes.append("INSERT ... SELECT became a full-rebuild table; confirm the original was not appending history")
+        sql, tree = self.conv(sel, cat, w.model, notes)
+        if len(key) == 1:
+            m["tests"] += [(key[0], "unique"), (key[0], "not_null")]
+        m.update(ctes=[("final", sql)], last="final", cols=sqlx.select_columns(tree), notes=notes, rank=1, key=key)
+
+    def _fill_gaps(self):
+        """Columns that other models read from this model but its flow never produces
+        (typically identity keys and SCD flags created by the old table DDL)."""
+        for m in self.models:
+            m["gap_cols"] = []
+            need, have = self.required.get(m["name"], set()), m.get("cols")
+            if not need or have is None:
+                continue
+            missing = sorted(c for c in need if c.lower() not in {h.lower() for h in have})
+            key = m.get("key") or []
+            for c in missing:
+                if re.search(r"(key|_sk|_id)$", c, flags=re.I) and key:
+                    cast = " || '|' || ".join(f"cast({k} as varchar)" for k in key)
+                    expr = sqlglot.transpile(f"md5({cast})", read="postgres", write=self.dialect)[0]
+                    m["gap_cols"].append(f"{expr} as {c}")
+                    m["notes"].append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
+                elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m["extras"]:
+                    m["gap_cols"].append(f"1 as {c}")
+                    m["notes"].append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
+                else:
+                    m["notes"].append(f"column {c} is read by other models but not produced here: add it by hand")
+                    m["rank"] = 2
+                m["rank"] = max(m["rank"], 1)
+
+    # ------------------------------------------------------------ writing
+    def write(self, out):
+        out = Path(out)
+        (out / "models").mkdir(parents=True, exist_ok=True)
+        yaml_dump = lambda d: yaml.safe_dump(d, sort_keys=False, width=120)
+        (out / "dbt_project.yml").write_text(yaml_dump({
+            "name": "modernized", "version": "0.1.0", "config-version": 2, "profile": "modernized",
+            "model-paths": ["models"], "snapshot-paths": ["snapshots"], "test-paths": ["tests"],
+            "flags": {"send_anonymous_usage_stats": False},
+            "vars": {k: v for k, v in sorted(self.vars.items())} or {},
+            "models": {"modernized": {"staging": {"+materialized": "view"}, "marts": {"+materialized": "table"}}},
+        }))
+        srcs = []
+        for name, s in sorted(self.sources.items()):
+            d = {"name": name}
+            if s["database"]:
+                d["database"] = s["database"]
+            d["schema"] = s["schema"]
+            d["tables"] = [{"name": t} for t in sorted(s["tables"])]
+            srcs.append(d)
+        (out / "models" / "_sources.yml").write_text(yaml_dump({"version": 2, "sources": srcs}))
+        by_folder = defaultdict(list)
+        for m in self.models:
+            folder = out / "models" / m["folder"]
+            folder.mkdir(parents=True, exist_ok=True)
+            cfg = ", ".join(f"{k}={v!r}" for k, v in m["config"].items() if v)
+            head = [f"-- Generated by etl-modernizer from SSIS package {m['package']}, task \"{m['task']}\".",
+                    f"-- Replaces the load of {m['table']}.", f"-- Status: {STATUS[m['rank']]}"]
+            head += [f"-- TODO {n}" for n in m["notes"]]
+            body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m["ctes"])
+            final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
+            (folder / f"{m['name']}.sql").write_text("{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n")
+            cols = defaultdict(list)
+            for col, t in m["tests"]:
+                if t not in cols[col]:
+                    cols[col].append(t)
+            entry = {"name": m["name"], "description": f"Draft converted from SSIS package {m['package']}, task '{m['task']}'. Conversion status: {STATUS[m['rank']]}."}
+            if cols:
+                entry["columns"] = [{"name": c, "data_tests": ts} for c, ts in cols.items()]
+            by_folder[m["folder"]].append(entry)
+        for folder, entries in by_folder.items():
+            (out / "models" / folder / "_models.yml").write_text(yaml_dump({"version": 2, "models": entries}))
+        if self.snapshots:
+            (out / "snapshots").mkdir(exist_ok=True)
+        for model, scd in self.snapshots:
+            check = scd["type2"] or "all"
+            (out / "snapshots" / f"{model}_snapshot.sql").write_text(
+                f"{{% snapshot {model}_snapshot %}}\n{{{{ config(target_schema='snapshots', unique_key={scd['key'][0]!r}, strategy='check', check_cols={check!r}) }}}}\n\n"
+                f"-- Type 2 history for {model}. SSIS tracked history on: {', '.join(scd['type2']) or 'n/a'}; overwrote: {', '.join(scd['type1']) or 'n/a'}.\n"
+                f"select * from {{{{ ref('{model}') }}}}\n\n{{% endsnapshot %}}\n")
+        if self.tests:
+            (out / "tests").mkdir(exist_ok=True)
+        for name, pkg, task, comp, ctes, last in self.tests:
+            body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in ctes)
+            (out / "tests" / f"{name}.sql").write_text(
+                "{{ config(severity='warn') }}\n\n" + f"-- SSIS package {pkg}, task \"{task}\" wrote these rows to the file destination '{comp}'.\n"
+                "-- In dbt they surface as a warning instead of a file nobody reads.\n\n" + body + f"\n\nselect *\nfrom {last}\n")
+        lines = ["# Migration notes", "", f"Target dialect: `{self.dialect}`. Every model is a draft: read the status and TODOs before trusting it.", ""]
+        for m in sorted(self.models, key=lambda x: -x["rank"]):
+            lines += [f"## {m['name']} ({STATUS[m['rank']]})", "", f"From `{m['package']}` / `{m['task']}`, replaces `{m['table']}`.", ""]
+            lines += [f"- {n}" for n in m["notes"]] or ["- no open points"]
+            lines.append("")
+        outside = [i for i in self.result["items"] if i["mode"] in ("manual", "ingest", "orchestration") and not i["kind"].startswith(("script_component", "oledb"))]
+        lines += ["## Work that does not become a dbt model", ""]
+        lines += [f"- `{i['package']}` / `{i['task']}`: {i['note']}" for i in outside]
+        (out / "MIGRATION_NOTES.md").write_text("\n".join(lines) + "\n")
+        return out

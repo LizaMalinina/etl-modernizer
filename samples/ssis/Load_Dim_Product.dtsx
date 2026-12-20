@@ -1,0 +1,66 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" DTS:CreationName="Microsoft.Package" DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="Load_Dim_Product" DTS:DTSID="{95B5F034-2D6D-0A74-0FF8-4C5EB5E6429A}" DTS:LastModifiedProductVersion="15.0.2000.180" DTS:VersionBuild="42">
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[SRC_ERP]" DTS:CreationName="OLEDB" DTS:DTSID="{DD6D6D25-EE3F-7737-0DC5-7680D379459A}" DTS:ObjectName="SRC_ERP">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=erp-sql01;Initial Catalog=ERP;Provider=SQLNCLI11.1;Integrated Security=SSPI;Auto Translate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[DWH]" DTS:CreationName="OLEDB" DTS:DTSID="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" DTS:ObjectName="DWH">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=dwh-sql01;Initial Catalog=DWH;Provider=MSOLEDBSQL19.1;Integrated Security=SSPI;Use Encryption for Data=Mandatory;Trust Server Certificate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Executables>
+    <DTS:Executable DTS:refId="Package\Stage products" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Stage products">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Stage products\ERP Product" componentClassID="Microsoft.OLEDBSource" name="ERP Product">
+            <properties><property name="AccessMode" dataType="System.String">0</property><property name="OpenRowset" dataType="System.String">[dbo].[Product]</property></properties>
+            <connections><connection refId="Package\Stage products\ERP Product.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[SRC_ERP]" connectionManagerRefId="Package.ConnectionManagers[SRC_ERP]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Stage products\ERP Product.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Stage products\ERP Product.Outputs[Output].Columns[Code]" name="Code" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage products\ERP Product.Outputs[Output].Columns[Name]" name="Name" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage products\ERP Product.Outputs[Output].Columns[CategoryID]" name="CategoryID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage products\ERP Product.Outputs[Output].Columns[UnitCost]" name="UnitCost" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Stage products\stg Product" componentClassID="Microsoft.OLEDBDestination" name="stg Product">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[stg].[Product]</property></properties>
+            <connections><connection refId="Package\Stage products\stg Product.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Stage products\stg Product.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Stage products\stg Product.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Stage products.Paths[ERP Product to stg Product]" name="Output" startId="Package\Stage products\ERP Product.Outputs[Output]" endId="Package\Stage products\stg Product.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Stage product categories" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Stage product categories">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Stage product categories\ERP ProductCategory" componentClassID="Microsoft.OLEDBSource" name="ERP ProductCategory">
+            <properties><property name="AccessMode" dataType="System.String">0</property><property name="OpenRowset" dataType="System.String">[dbo].[ProductCategory]</property></properties>
+            <connections><connection refId="Package\Stage product categories\ERP ProductCategory.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[SRC_ERP]" connectionManagerRefId="Package.ConnectionManagers[SRC_ERP]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Stage product categories\ERP ProductCategory.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Stage product categories\ERP ProductCategory.Outputs[Output].Columns[CategoryID]" name="CategoryID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage product categories\ERP ProductCategory.Outputs[Output].Columns[Name]" name="Name" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Stage product categories\stg ProductCategory" componentClassID="Microsoft.OLEDBDestination" name="stg ProductCategory">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[stg].[ProductCategory]</property></properties>
+            <connections><connection refId="Package\Stage product categories\stg ProductCategory.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Stage product categories\stg ProductCategory.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Stage product categories\stg ProductCategory.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Stage product categories.Paths[ERP ProductCategory to stg ProductCategory]" name="Output" startId="Package\Stage product categories\ERP ProductCategory.Outputs[Output]" endId="Package\Stage product categories\stg ProductCategory.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Insert new products" DTS:CreationName="Microsoft.ExecuteSQLTask" DTS:ExecutableType="Microsoft.ExecuteSQLTask" DTS:ObjectName="Insert new products">
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" SQLTask:Connection="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" SQLTask:SqlStatementSource="INSERT INTO dw.DimProduct (ProductCode, ProductName, Category, UnitCost)&#10;SELECT p.Code, p.Name, ISNULL(c.Name, 'Unknown'), p.UnitCost&#10;FROM stg.Product p&#10;LEFT JOIN stg.ProductCategory c ON c.CategoryID = p.CategoryID&#10;WHERE NOT EXISTS (SELECT 1 FROM dw.DimProduct d WHERE d.ProductCode = p.Code)" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 1]" DTS:From="Package\Stage products" DTS:To="Package\Insert new products" DTS:ObjectName="Constraint 1" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 2]" DTS:From="Package\Stage product categories" DTS:To="Package\Insert new products" DTS:ObjectName="Constraint 2" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

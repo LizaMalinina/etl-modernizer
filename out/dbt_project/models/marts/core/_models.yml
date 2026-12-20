@@ -1,0 +1,38 @@
+version: 2
+models:
+- name: dim_customer
+  description: 'Draft converted from SSIS package Load_Dim_Customer, task ''Load DimCustomer''. Conversion status: REVIEW.'
+  columns:
+  - name: CustomerID
+    data_tests:
+    - unique
+    - not_null
+- name: dim_product
+  description: 'Draft converted from SSIS package Load_Dim_Product, task ''Insert new products''. Conversion status: REVIEW.'
+  columns:
+  - name: ProductCode
+    data_tests:
+    - unique
+    - not_null
+- name: fct_sales
+  description: 'Draft converted from SSIS package Load_Fact_Sales, task ''Load FactSales''. Conversion status: REVIEW.'
+  columns:
+  - name: CustomerID
+    data_tests:
+    - relationships:
+        arguments:
+          to: ref('dim_customer')
+          field: CustomerID
+        config:
+          severity: warn
+  - name: ProductCode
+    data_tests:
+    - relationships:
+        arguments:
+          to: ref('dim_product')
+          field: ProductCode
+        config:
+          severity: warn
+- name: fct_gl_balance
+  description: 'Draft converted from SSIS package Load_Finance_GL, task ''Load GL balances''. Conversion status: MANUAL WORK
+    NEEDED.'

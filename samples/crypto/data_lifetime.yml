@@ -1,0 +1,7 @@
+# How long must the data behind each connection stay confidential?
+# Key = SSIS connection manager name or database name. The data owner decides these values.
+SRC_ERP: {classification: "customer and order data", years: 10}
+SRC_CRM: {classification: "customer segments (personal data)", years: 10}
+DWH: {classification: "warehouse incl. finance", years: 15}
+FTP_Partner: {classification: "partner price files", years: 2}
+SMTP_Ops: {classification: "operational notifications", years: 1}

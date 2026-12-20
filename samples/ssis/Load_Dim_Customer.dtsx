@@ -1,0 +1,113 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" DTS:CreationName="Microsoft.Package" DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="Load_Dim_Customer" DTS:DTSID="{BE7F8327-6C95-2409-7E54-83663B0E71DA}" DTS:LastModifiedProductVersion="15.0.2000.180" DTS:VersionBuild="42">
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[SRC_ERP]" DTS:CreationName="OLEDB" DTS:DTSID="{DD6D6D25-EE3F-7737-0DC5-7680D379459A}" DTS:ObjectName="SRC_ERP">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=erp-sql01;Initial Catalog=ERP;Provider=SQLNCLI11.1;Integrated Security=SSPI;Auto Translate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[SRC_CRM]" DTS:CreationName="ADO.NET:System.Data.SqlClient.SqlConnection" DTS:DTSID="{C6CAC631-771A-A37B-B0E8-12E445AA0323}" DTS:ObjectName="SRC_CRM">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=crm-sql02;Initial Catalog=CRM;User ID=etl_reader;Encrypt=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[DWH]" DTS:CreationName="OLEDB" DTS:DTSID="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" DTS:ObjectName="DWH">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=dwh-sql01;Initial Catalog=DWH;Provider=MSOLEDBSQL19.1;Integrated Security=SSPI;Use Encryption for Data=Mandatory;Trust Server Certificate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Executables>
+    <DTS:Executable DTS:refId="Package\Truncate staging" DTS:CreationName="Microsoft.ExecuteSQLTask" DTS:ExecutableType="Microsoft.ExecuteSQLTask" DTS:ObjectName="Truncate staging">
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" SQLTask:Connection="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" SQLTask:SqlStatementSource="TRUNCATE TABLE stg.Customer; TRUNCATE TABLE stg.CustomerSegment;" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Stage customers" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Stage customers">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Stage customers\ERP Customer" componentClassID="Microsoft.OLEDBSource" name="ERP Customer">
+            <properties><property name="AccessMode" dataType="System.String">0</property><property name="OpenRowset" dataType="System.String">[dbo].[Customer]</property></properties>
+            <connections><connection refId="Package\Stage customers\ERP Customer.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[SRC_ERP]" connectionManagerRefId="Package.ConnectionManagers[SRC_ERP]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Stage customers\ERP Customer.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Stage customers\ERP Customer.Outputs[Output].Columns[CustomerID]" name="CustomerID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage customers\ERP Customer.Outputs[Output].Columns[FirstName]" name="FirstName" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage customers\ERP Customer.Outputs[Output].Columns[LastName]" name="LastName" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage customers\ERP Customer.Outputs[Output].Columns[CountryCode]" name="CountryCode" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage customers\ERP Customer.Outputs[Output].Columns[Status]" name="Status" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage customers\ERP Customer.Outputs[Output].Columns[ModifiedDate]" name="ModifiedDate" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Stage customers\stg Customer" componentClassID="Microsoft.OLEDBDestination" name="stg Customer">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[stg].[Customer]</property></properties>
+            <connections><connection refId="Package\Stage customers\stg Customer.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Stage customers\stg Customer.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Stage customers\stg Customer.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Stage customers.Paths[ERP Customer to stg Customer]" name="Output" startId="Package\Stage customers\ERP Customer.Outputs[Output]" endId="Package\Stage customers\stg Customer.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Stage CRM segments" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Stage CRM segments">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Stage CRM segments\CRM Segments" componentClassID="Microsoft.ManagedComponentHost" name="CRM Segments">
+            <properties><property name="AccessMode" dataType="System.String">0</property><property name="TableOrViewName" dataType="System.String">"dbo"."CustomerSegment"</property><property name="UserComponentTypeName" dataType="System.String">Microsoft.SqlServer.Dts.Pipeline.DataReaderSourceAdapter, Microsoft.SqlServer.ADONETSrc, Version=15.0.0.0</property></properties>
+            <connections><connection refId="Package\Stage CRM segments\CRM Segments.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[SRC_CRM]" connectionManagerRefId="Package.ConnectionManagers[SRC_CRM]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Stage CRM segments\CRM Segments.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Stage CRM segments\CRM Segments.Outputs[Output].Columns[CustomerID]" name="CustomerID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage CRM segments\CRM Segments.Outputs[Output].Columns[Segment]" name="Segment" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Stage CRM segments\CRM Segments.Outputs[Output].Columns[ValidFrom]" name="ValidFrom" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Stage CRM segments\stg CustomerSegment" componentClassID="Microsoft.OLEDBDestination" name="stg CustomerSegment">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[stg].[CustomerSegment]</property></properties>
+            <connections><connection refId="Package\Stage CRM segments\stg CustomerSegment.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Stage CRM segments\stg CustomerSegment.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Stage CRM segments\stg CustomerSegment.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Stage CRM segments.Paths[CRM Segments to stg CustomerSegment]" name="Output" startId="Package\Stage CRM segments\CRM Segments.Outputs[Output]" endId="Package\Stage CRM segments\stg CustomerSegment.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Load DimCustomer" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Load DimCustomer">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Load DimCustomer\Staged customers" componentClassID="Microsoft.OLEDBSource" name="Staged customers">
+            <properties><property name="AccessMode" dataType="System.String">2</property><property name="SqlCommand" dataType="System.String">SELECT c.CustomerID, c.FirstName, c.LastName, c.CountryCode, c.Status, s.Segment
+FROM stg.Customer c
+LEFT JOIN stg.CustomerSegment s ON s.CustomerID = c.CustomerID
+WHERE c.Status &lt;&gt; 'D'</property></properties>
+            <connections><connection refId="Package\Load DimCustomer\Staged customers.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Load DimCustomer\Staged customers.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load DimCustomer\Staged customers.Outputs[Output].Columns[CustomerID]" name="CustomerID" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Staged customers.Outputs[Output].Columns[FirstName]" name="FirstName" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Staged customers.Outputs[Output].Columns[LastName]" name="LastName" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Staged customers.Outputs[Output].Columns[CountryCode]" name="CountryCode" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Staged customers.Outputs[Output].Columns[Status]" name="Status" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Staged customers.Outputs[Output].Columns[Segment]" name="Segment" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load DimCustomer\Derive names" componentClassID="Microsoft.DerivedColumn" name="Derive names">
+            <properties></properties>
+            <inputs><input refId="Package\Load DimCustomer\Derive names.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load DimCustomer\Derive names.Inputs[Input].Columns[FirstName]" cachedName="FirstName" lineageId="upstream.Columns[FirstName]"><properties></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\Derive names.Inputs[Input].Columns[LastName]" cachedName="LastName" lineageId="upstream.Columns[LastName]"><properties></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\Derive names.Inputs[Input].Columns[Status]" cachedName="Status" lineageId="upstream.Columns[Status]"><properties></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load DimCustomer\Derive names.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load DimCustomer\Derive names.Outputs[Output].Columns[FullName]" name="FullName" dataType="wstr"><properties><property name="FriendlyExpression" dataType="System.String">TRIM(FirstName) + " " + TRIM(LastName)</property></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Derive names.Outputs[Output].Columns[IsActive]" name="IsActive" dataType="i4"><properties><property name="FriendlyExpression" dataType="System.String">Status == "A" ? 1 : 0</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load DimCustomer\Lookup country" componentClassID="Microsoft.Lookup" name="Lookup country">
+            <properties><property name="SqlCommand" dataType="System.String">SELECT CountryCode, CountryName, Region FROM ref.Country</property><property name="NoMatchBehavior" dataType="System.String">1</property></properties>
+            <connections><connection refId="Package\Load DimCustomer\Lookup country.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load DimCustomer\Lookup country.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load DimCustomer\Lookup country.Inputs[Input].Columns[CountryCode]" cachedName="CountryCode" lineageId="upstream.Columns[CountryCode]"><properties><property name="JoinToReferenceColumn" dataType="System.String">CountryCode</property></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load DimCustomer\Lookup country.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load DimCustomer\Lookup country.Outputs[Output].Columns[CountryName]" name="CountryName" dataType="wstr"><properties><property name="CopyFromReferenceColumn" dataType="System.String">CountryName</property></properties></outputColumn><outputColumn refId="Package\Load DimCustomer\Lookup country.Outputs[Output].Columns[Region]" name="Region" dataType="wstr"><properties><property name="CopyFromReferenceColumn" dataType="System.String">Region</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load DimCustomer\SCD DimCustomer" componentClassID="Microsoft.SCD" name="SCD DimCustomer">
+            <properties><property name="SqlCommand" dataType="System.String">SELECT * FROM [dw].[DimCustomer]</property></properties>
+            <connections><connection refId="Package\Load DimCustomer\SCD DimCustomer.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input].Columns[CustomerID]" cachedName="CustomerID" lineageId="upstream.Columns[CustomerID]"><properties><property name="ColumnType" dataType="System.String">1</property></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input].Columns[FullName]" cachedName="FullName" lineageId="upstream.Columns[FullName]"><properties><property name="ColumnType" dataType="System.String">2</property></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input].Columns[IsActive]" cachedName="IsActive" lineageId="upstream.Columns[IsActive]"><properties><property name="ColumnType" dataType="System.String">2</property></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input].Columns[Segment]" cachedName="Segment" lineageId="upstream.Columns[Segment]"><properties><property name="ColumnType" dataType="System.String">3</property></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input].Columns[CountryName]" cachedName="CountryName" lineageId="upstream.Columns[CountryName]"><properties><property name="ColumnType" dataType="System.String">3</property></properties></inputColumn><inputColumn refId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input].Columns[Region]" cachedName="Region" lineageId="upstream.Columns[Region]"><properties><property name="ColumnType" dataType="System.String">3</property></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load DimCustomer\SCD DimCustomer.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+            <component refId="Package\Load DimCustomer\DimCustomer" componentClassID="Microsoft.OLEDBDestination" name="DimCustomer">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[dw].[DimCustomer]</property></properties>
+            <connections><connection refId="Package\Load DimCustomer\DimCustomer.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load DimCustomer\DimCustomer.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load DimCustomer\DimCustomer.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Load DimCustomer.Paths[Staged customers to Derive names]" name="Output" startId="Package\Load DimCustomer\Staged customers.Outputs[Output]" endId="Package\Load DimCustomer\Derive names.Inputs[Input]" />
+            <path refId="Package\Load DimCustomer.Paths[Derive names to Lookup country]" name="Output" startId="Package\Load DimCustomer\Derive names.Outputs[Output]" endId="Package\Load DimCustomer\Lookup country.Inputs[Input]" />
+            <path refId="Package\Load DimCustomer.Paths[Lookup country to SCD DimCustomer]" name="Output" startId="Package\Load DimCustomer\Lookup country.Outputs[Output]" endId="Package\Load DimCustomer\SCD DimCustomer.Inputs[Input]" />
+            <path refId="Package\Load DimCustomer.Paths[SCD DimCustomer to DimCustomer]" name="Output" startId="Package\Load DimCustomer\SCD DimCustomer.Outputs[Output]" endId="Package\Load DimCustomer\DimCustomer.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 1]" DTS:From="Package\Truncate staging" DTS:To="Package\Stage customers" DTS:ObjectName="Constraint 1" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 2]" DTS:From="Package\Truncate staging" DTS:To="Package\Stage CRM segments" DTS:ObjectName="Constraint 2" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 3]" DTS:From="Package\Stage customers" DTS:To="Package\Load DimCustomer" DTS:ObjectName="Constraint 3" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 4]" DTS:From="Package\Stage CRM segments" DTS:To="Package\Load DimCustomer" DTS:ObjectName="Constraint 4" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

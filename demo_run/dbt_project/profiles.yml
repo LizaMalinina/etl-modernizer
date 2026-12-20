@@ -1,0 +1,10 @@
+modernized:
+  target: demo
+  outputs:
+    demo:
+      type: duckdb
+      path: /home/claude/etl-modernizer/demo_run/dbt_project/demo/dev.duckdb
+      attach:
+        - {path: /home/claude/etl-modernizer/demo_run/dbt_project/demo/ERP.duckdb, alias: ERP, read_only: true}
+        - {path: /home/claude/etl-modernizer/demo_run/dbt_project/demo/CRM.duckdb, alias: CRM, read_only: true}
+        - {path: /home/claude/etl-modernizer/demo_run/dbt_project/demo/DWH.duckdb, alias: DWH, read_only: true}

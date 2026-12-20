@@ -1,0 +1,26 @@
+version: 2
+sources:
+- name: crm_dbo
+  database: CRM
+  schema: dbo
+  tables:
+  - name: CustomerSegment
+- name: dwh_ref
+  database: DWH
+  schema: ref
+  tables:
+  - name: Country
+- name: erp_dbo
+  database: ERP
+  schema: dbo
+  tables:
+  - name: Customer
+  - name: GLEntry
+  - name: OrderHeader
+  - name: OrderLine
+  - name: Product
+  - name: ProductCategory
+- name: landing
+  schema: landing
+  tables:
+  - name: ff_price_list

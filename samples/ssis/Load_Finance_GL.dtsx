@@ -1,0 +1,177 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" DTS:CreationName="Microsoft.Package" DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="Load_Finance_GL" DTS:DTSID="{C3497D61-26D5-C07C-FBDD-48A9A5963609}" DTS:LastModifiedProductVersion="15.0.2000.180" DTS:VersionBuild="42">
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[SRC_ERP]" DTS:CreationName="OLEDB" DTS:DTSID="{DD6D6D25-EE3F-7737-0DC5-7680D379459A}" DTS:ObjectName="SRC_ERP">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=erp-sql01;Initial Catalog=ERP;Provider=SQLNCLI11.1;Integrated Security=SSPI;Auto Translate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[DWH]" DTS:CreationName="OLEDB" DTS:DTSID="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" DTS:ObjectName="DWH">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="Data Source=dwh-sql01;Initial Catalog=DWH;Provider=MSOLEDBSQL19.1;Integrated Security=SSPI;Use Encryption for Data=Mandatory;Trust Server Certificate=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[SMTP_Ops]" DTS:CreationName="SMTP" DTS:DTSID="{E35404FE-9FCB-B5A6-C173-8609B26327FF}" DTS:ObjectName="SMTP_Ops">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager DTS:ConnectionString="SmtpServer=mail.corp.example;UseWindowsAuthentication=False;EnableSsl=False;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Executables>
+    <DTS:Executable DTS:refId="Package\Fetch FX rates from API" DTS:CreationName="Microsoft.ScriptTask" DTS:ExecutableType="Microsoft.ScriptTask" DTS:ObjectName="Fetch FX rates from API">
+      <DTS:ObjectData><ScriptProject Name="ST_fx" VSTAMajorVersion="16" Language="CSharp"><ProjectItem Name="ScriptMain.cs" Encoding="UTF8"><![CDATA[using System;
+using System.Net;
+public void Main() {
+  var xml = new WebClient().DownloadString("https://fx.example/daily.xml");
+  // parse and upsert rate 0
+  // parse and upsert rate 1
+  // parse and upsert rate 2
+  // parse and upsert rate 3
+  // parse and upsert rate 4
+  // parse and upsert rate 5
+  // parse and upsert rate 6
+  // parse and upsert rate 7
+  // parse and upsert rate 8
+  // parse and upsert rate 9
+  // parse and upsert rate 10
+  // parse and upsert rate 11
+  // parse and upsert rate 12
+  // parse and upsert rate 13
+  // parse and upsert rate 14
+  // parse and upsert rate 15
+  // parse and upsert rate 16
+  // parse and upsert rate 17
+  // parse and upsert rate 18
+  // parse and upsert rate 19
+  // parse and upsert rate 20
+  // parse and upsert rate 21
+  // parse and upsert rate 22
+  // parse and upsert rate 23
+  // parse and upsert rate 24
+  // parse and upsert rate 25
+  // parse and upsert rate 26
+  // parse and upsert rate 27
+  // parse and upsert rate 28
+  // parse and upsert rate 29
+  // parse and upsert rate 30
+  // parse and upsert rate 31
+  // parse and upsert rate 32
+  // parse and upsert rate 33
+  // parse and upsert rate 34
+  // parse and upsert rate 35
+  // parse and upsert rate 36
+  // parse and upsert rate 37
+  // parse and upsert rate 38
+  // parse and upsert rate 39
+  // parse and upsert rate 40
+  // parse and upsert rate 41
+  // parse and upsert rate 42
+  // parse and upsert rate 43
+  // parse and upsert rate 44
+  // parse and upsert rate 45
+  // parse and upsert rate 46
+  // parse and upsert rate 47
+  // parse and upsert rate 48
+  // parse and upsert rate 49
+  // parse and upsert rate 50
+  // parse and upsert rate 51
+  // parse and upsert rate 52
+  // parse and upsert rate 53
+  // parse and upsert rate 54
+  // parse and upsert rate 55
+  // parse and upsert rate 56
+  // parse and upsert rate 57
+  // parse and upsert rate 58
+  // parse and upsert rate 59
+  Dts.TaskResult = (int)ScriptResults.Success;
+}]]></ProjectItem></ScriptProject></DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Rebuild GL staging" DTS:CreationName="Microsoft.ExecuteSQLTask" DTS:ExecutableType="Microsoft.ExecuteSQLTask" DTS:ObjectName="Rebuild GL staging">
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" SQLTask:Connection="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" SQLTask:SqlStatementSource="EXEC dbo.usp_RebuildGLStaging @PeriodKey = ?" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Load GL balances" DTS:CreationName="Microsoft.Pipeline" DTS:ExecutableType="Microsoft.Pipeline" DTS:ObjectName="Load GL balances">
+      <DTS:ObjectData>
+        <pipeline version="1">
+          <components>
+            <component refId="Package\Load GL balances\ERP GL entries" componentClassID="Microsoft.OLEDBSource" name="ERP GL entries">
+            <properties><property name="AccessMode" dataType="System.String">2</property><property name="SqlCommand" dataType="System.String">SELECT e.AccountCode, e.PeriodKey, e.CostCentre, e.Amount, e.CurrencyCode
+FROM dbo.GLEntry e
+WHERE e.PeriodKey = ?</property></properties>
+            <connections><connection refId="Package\Load GL balances\ERP GL entries.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[SRC_ERP]" connectionManagerRefId="Package.ConnectionManagers[SRC_ERP]" name="OleDbConnection" /></connections>
+            <outputs><output refId="Package\Load GL balances\ERP GL entries.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load GL balances\ERP GL entries.Outputs[Output].Columns[AccountCode]" name="AccountCode" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load GL balances\ERP GL entries.Outputs[Output].Columns[PeriodKey]" name="PeriodKey" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load GL balances\ERP GL entries.Outputs[Output].Columns[CostCentre]" name="CostCentre" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load GL balances\ERP GL entries.Outputs[Output].Columns[Amount]" name="Amount" dataType="wstr"><properties></properties></outputColumn><outputColumn refId="Package\Load GL balances\ERP GL entries.Outputs[Output].Columns[CurrencyCode]" name="CurrencyCode" dataType="wstr"><properties></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load GL balances\Apply allocation rules" componentClassID="Microsoft.ManagedComponentHost" name="Apply allocation rules">
+            <properties><property name="SourceCode" dataType="System.String">public override void Input0_ProcessInputRow(Input0Buffer Row) {
+  if (Row.AccountCode.StartsWith("60")) Row.Amount = Row.Amount * 0.1m;
+  if (Row.AccountCode.StartsWith("61")) Row.Amount = Row.Amount * 0.2m;
+  if (Row.AccountCode.StartsWith("62")) Row.Amount = Row.Amount * 0.3m;
+  if (Row.AccountCode.StartsWith("63")) Row.Amount = Row.Amount * 0.4m;
+  if (Row.AccountCode.StartsWith("64")) Row.Amount = Row.Amount * 0.5m;
+  if (Row.AccountCode.StartsWith("65")) Row.Amount = Row.Amount * 0.6m;
+  if (Row.AccountCode.StartsWith("66")) Row.Amount = Row.Amount * 0.7m;
+  if (Row.AccountCode.StartsWith("67")) Row.Amount = Row.Amount * 0.8m;
+  if (Row.AccountCode.StartsWith("68")) Row.Amount = Row.Amount * 0.9m;
+  if (Row.AccountCode.StartsWith("69")) Row.Amount = Row.Amount * 0.10m;
+  if (Row.AccountCode.StartsWith("70")) Row.Amount = Row.Amount * 0.11m;
+  if (Row.AccountCode.StartsWith("71")) Row.Amount = Row.Amount * 0.12m;
+  if (Row.AccountCode.StartsWith("72")) Row.Amount = Row.Amount * 0.13m;
+  if (Row.AccountCode.StartsWith("73")) Row.Amount = Row.Amount * 0.14m;
+  if (Row.AccountCode.StartsWith("74")) Row.Amount = Row.Amount * 0.15m;
+  if (Row.AccountCode.StartsWith("75")) Row.Amount = Row.Amount * 0.16m;
+  if (Row.AccountCode.StartsWith("76")) Row.Amount = Row.Amount * 0.17m;
+  if (Row.AccountCode.StartsWith("77")) Row.Amount = Row.Amount * 0.18m;
+  if (Row.AccountCode.StartsWith("78")) Row.Amount = Row.Amount * 0.19m;
+  if (Row.AccountCode.StartsWith("79")) Row.Amount = Row.Amount * 0.20m;
+  if (Row.AccountCode.StartsWith("80")) Row.Amount = Row.Amount * 0.21m;
+  if (Row.AccountCode.StartsWith("81")) Row.Amount = Row.Amount * 0.22m;
+  if (Row.AccountCode.StartsWith("82")) Row.Amount = Row.Amount * 0.23m;
+  if (Row.AccountCode.StartsWith("83")) Row.Amount = Row.Amount * 0.24m;
+  if (Row.AccountCode.StartsWith("84")) Row.Amount = Row.Amount * 0.25m;
+  if (Row.AccountCode.StartsWith("85")) Row.Amount = Row.Amount * 0.26m;
+  if (Row.AccountCode.StartsWith("86")) Row.Amount = Row.Amount * 0.27m;
+  if (Row.AccountCode.StartsWith("87")) Row.Amount = Row.Amount * 0.28m;
+  if (Row.AccountCode.StartsWith("88")) Row.Amount = Row.Amount * 0.29m;
+  if (Row.AccountCode.StartsWith("89")) Row.Amount = Row.Amount * 0.30m;
+  if (Row.AccountCode.StartsWith("90")) Row.Amount = Row.Amount * 0.31m;
+  if (Row.AccountCode.StartsWith("91")) Row.Amount = Row.Amount * 0.32m;
+  if (Row.AccountCode.StartsWith("92")) Row.Amount = Row.Amount * 0.33m;
+  if (Row.AccountCode.StartsWith("93")) Row.Amount = Row.Amount * 0.34m;
+  if (Row.AccountCode.StartsWith("94")) Row.Amount = Row.Amount * 0.35m;
+}</property><property name="UserComponentTypeName" dataType="System.String">Microsoft.SqlServer.Dts.Pipeline.ScriptComponentHost, Microsoft.SqlServer.TxScript, Version=15.0.0.0</property></properties>
+            <inputs><input refId="Package\Load GL balances\Apply allocation rules.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load GL balances\Apply allocation rules.Inputs[Input].Columns[AccountCode]" cachedName="AccountCode" lineageId="upstream.Columns[AccountCode]"><properties></properties></inputColumn><inputColumn refId="Package\Load GL balances\Apply allocation rules.Inputs[Input].Columns[Amount]" cachedName="Amount" lineageId="upstream.Columns[Amount]"><properties></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load GL balances\Apply allocation rules.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+            <component refId="Package\Load GL balances\Sum by account and period" componentClassID="Microsoft.Aggregate" name="Sum by account and period">
+            <properties></properties>
+            <inputs><input refId="Package\Load GL balances\Sum by account and period.Inputs[Input]" name="Input"><inputColumns><inputColumn refId="Package\Load GL balances\Sum by account and period.Inputs[Input].Columns[AccountCode]" cachedName="AccountCode" lineageId="upstream.Columns[AccountCode]"><properties></properties></inputColumn><inputColumn refId="Package\Load GL balances\Sum by account and period.Inputs[Input].Columns[PeriodKey]" cachedName="PeriodKey" lineageId="upstream.Columns[PeriodKey]"><properties></properties></inputColumn><inputColumn refId="Package\Load GL balances\Sum by account and period.Inputs[Input].Columns[Amount]" cachedName="Amount" lineageId="upstream.Columns[Amount]"><properties></properties></inputColumn></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load GL balances\Sum by account and period.Outputs[Output]" name="Output"><properties></properties><outputColumns><outputColumn refId="Package\Load GL balances\Sum by account and period.Outputs[Output].Columns[AccountCode]" name="AccountCode" dataType="wstr"><properties><property name="AggregationType" dataType="System.String">0</property><property name="AggregationColumnId" dataType="System.String">#{Package\Load GL balances\Sum by account and period.Inputs[Input].Columns[AccountCode]}</property></properties></outputColumn><outputColumn refId="Package\Load GL balances\Sum by account and period.Outputs[Output].Columns[PeriodKey]" name="PeriodKey" dataType="i4"><properties><property name="AggregationType" dataType="System.String">0</property><property name="AggregationColumnId" dataType="System.String">#{Package\Load GL balances\Sum by account and period.Inputs[Input].Columns[PeriodKey]}</property></properties></outputColumn><outputColumn refId="Package\Load GL balances\Sum by account and period.Outputs[Output].Columns[Amount]" name="Amount" dataType="numeric"><properties><property name="AggregationType" dataType="System.String">4</property><property name="AggregationColumnId" dataType="System.String">#{Package\Load GL balances\Sum by account and period.Inputs[Input].Columns[Amount]}</property></properties></outputColumn></outputColumns></output></outputs></component>
+            <component refId="Package\Load GL balances\FactGLBalance" componentClassID="Microsoft.OLEDBDestination" name="FactGLBalance">
+            <properties><property name="AccessMode" dataType="System.String">3</property><property name="OpenRowset" dataType="System.String">[dw].[FactGLBalance]</property></properties>
+            <connections><connection refId="Package\Load GL balances\FactGLBalance.Connections[OleDbConnection]" connectionManagerID="Package.ConnectionManagers[DWH]" connectionManagerRefId="Package.ConnectionManagers[DWH]" name="OleDbConnection" /></connections>
+            <inputs><input refId="Package\Load GL balances\FactGLBalance.Inputs[Input]" name="Input"><inputColumns></inputColumns></input></inputs>
+            <outputs><output refId="Package\Load GL balances\FactGLBalance.Outputs[Output]" name="Output"><properties></properties><outputColumns></outputColumns></output></outputs></component>
+          </components>
+          <paths>
+            <path refId="Package\Load GL balances.Paths[ERP GL entries to Apply allocation rules]" name="Output" startId="Package\Load GL balances\ERP GL entries.Outputs[Output]" endId="Package\Load GL balances\Apply allocation rules.Inputs[Input]" />
+            <path refId="Package\Load GL balances.Paths[Apply allocation rules to Sum by account and period]" name="Output" startId="Package\Load GL balances\Apply allocation rules.Outputs[Output]" endId="Package\Load GL balances\Sum by account and period.Inputs[Input]" />
+            <path refId="Package\Load GL balances.Paths[Sum by account and period to FactGLBalance]" name="Output" startId="Package\Load GL balances\Sum by account and period.Outputs[Output]" endId="Package\Load GL balances\FactGLBalance.Inputs[Input]" />
+          </paths>
+        </pipeline>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Flag closed periods" DTS:CreationName="Microsoft.ExecuteSQLTask" DTS:ExecutableType="Microsoft.ExecuteSQLTask" DTS:ObjectName="Flag closed periods">
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" SQLTask:Connection="{3EA68EF4-3ED0-E576-F2B2-50D8F5BA321F}" SQLTask:SqlStatementSource="UPDATE dw.DimPeriod SET IsClosed = 1 WHERE PeriodEnd &lt; DATEADD(month, -1, GETDATE())" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable DTS:refId="Package\Mail on completion" DTS:CreationName="Microsoft.SendMailTask" DTS:ExecutableType="Microsoft.SendMailTask" DTS:ObjectName="Mail on completion">
+      
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 1]" DTS:From="Package\Fetch FX rates from API" DTS:To="Package\Rebuild GL staging" DTS:ObjectName="Constraint 1" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 2]" DTS:From="Package\Rebuild GL staging" DTS:To="Package\Load GL balances" DTS:ObjectName="Constraint 2" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 3]" DTS:From="Package\Load GL balances" DTS:To="Package\Flag closed periods" DTS:ObjectName="Constraint 3" />
+    <DTS:PrecedenceConstraint DTS:refId="Package.PrecedenceConstraints[Constraint 4]" DTS:From="Package\Flag closed periods" DTS:To="Package\Mail on completion" DTS:ObjectName="Constraint 4" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>
