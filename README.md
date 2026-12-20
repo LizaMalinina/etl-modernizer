@@ -118,38 +118,51 @@ Each row of `column_lineage.csv` has a kind:
 |---|---|
 | copied, renamed | one source column, unchanged |
 | derived | computed, converted, looked up, or made from several columns |
-| constant | not made from any column (a literal or an SSIS variable) |
-| procedure | ends at the result of a stored procedure, which the package does not open |
+| constant | a literal; the `value` column shows it, for example `"N/A"` or `CAST(1 AS BIT)` |
+| generated | made from no column but not a literal: an SSIS variable, a function such as `GETDATE()`, a row count; `value` shows the expression |
+| procedure | ends at the result of a stored procedure or table function, which the package does not open |
 | uncertain | at least part of the answer is a list of candidates in `possible_sources`; verify manually |
-| partial, unresolved | some or all of the chain could not be followed; the note names the component |
+| partial, unresolved | some or all of the chain could not be followed; the note says why |
 
 Where candidates come from:
 
-- A column computed by a script, custom or text mining component: the
-  component's code is not readable from the package, but the columns it reads
-  are. Example from a real package: `RowHash`, computed by a custom "Row Hash"
-  component, lists the columns that component reads as possible sources.
-- A query column that is not qualified with a table, in a query that reads
+- A column computed, or possibly overwritten, by a script, custom or text
+  mining component: its code is not readable from the package, but the columns
+  it reads are. Example from a real package: `RowHash`, computed by a custom
+  "Row Hash" component, lists the columns that component reads.
+- A query column that is not qualified with a table, in a query that joins
   several tables: it comes from one of them, and all are listed.
+- An unqualified column in a MERGE: it belongs to the target or to the source.
+- A table or query that comes from an SSIS variable at run time: only the
+  design-time value is in the package.
 - A lookup on a cache connection that is filled in more than one place.
+- A derived column expression that names a column without its column id.
 
 A candidate is never reported as a source, and `modernizer column-impact`
-prints certain and possible dependencies separately. The output is
-deterministic: the same packages always give the same file, byte for byte.
+prints certain and possible dependencies separately, follows tables that are
+loaded by one flow and read by another, and says how many columns are untraced.
+The output is deterministic: the same packages always give the same file, byte
+for byte.
 
-On the 105 distinct real packages there are 1,041 target columns:
+On the 105 distinct real packages there are 1,047 rows:
 
 | Outcome | Columns | Share |
 |---|---|---|
-| Traced to source columns, or constant | 713 | 68.5 % |
-| Ends at a stored procedure result | 302 | 29.0 % |
-| Candidates listed, needs verification | 12 | 1.2 % |
-| Unresolved | 14 | 1.3 % |
+| Traced to source columns, or a constant or generated value | 713 | 68.1 % |
+| Ends at a stored procedure result | 302 | 28.8 % |
+| Candidates listed, needs verification | 12 | 1.1 % |
+| Unresolved | 20 | 1.9 % |
 
-The 14 unresolved columns come from a script component that produces rows
-without reading any column, and from two incomplete packages whose data flows
-have no source. MERGE statements are traced through their UPDATE and INSERT
-branches, and a cache lookup is followed to the flow that fills the cache.
+The 20 unresolved rows are: a script component that produces rows without
+reading any column (6), script components and OLE DB commands that end a data
+flow, whose target the tool does not read (6), and two incomplete packages
+whose data flows refer to columns that do not exist (8).
+
+Not traced, and reported as one unresolved row each rather than left out:
+UPDATE ... FROM and SELECT ... INTO statements, and components other than
+destinations that end a data flow. Not reported at all: destinations of kinds
+the parser does not recognise as destinations (SQL Server Destination, ODBC).
+See the open issues.
 
 The synthetic sample packages record no column mappings, so their data flows
 are reported as unresolved; their INSERT ... SELECT and MERGE statements are
@@ -283,7 +296,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 173 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 196 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 

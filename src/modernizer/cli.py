@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import yaml
@@ -101,7 +102,12 @@ def cmd_reconcile_queries(a):
 
 
 def cmd_column_impact(a):
-    certain, possible = collineage.impact(collineage.column_lineage(parse_folder(a.folder)), a.column)
+    if not Path(a.folder).exists():
+        sys.exit(f"{a.folder} does not exist")
+    rows = collineage.column_lineage(parse_folder(a.folder))
+    certain, possible = collineage.impact(rows, a.column)
+    if not collineage.is_known_column(rows, a.column):
+        print(f"{a.column} is not read by any traced column. Check the spelling against column_lineage.csv.")
     print(f"{len(certain)} target column(s) depend on {a.column}:")
     for table, column in certain:
         print(f"  {table}.{column}")
@@ -109,6 +115,9 @@ def cmd_column_impact(a):
         print(f"{len(possible)} more may depend on it (the package does not say for certain; verify manually):")
         for table, column in possible:
             print(f"  {table}.{column}")
+    untraced = sum(r["kind"] in ("unresolved", "partial") for r in rows)
+    if untraced:
+        print(f"{untraced} target column(s) in these packages are not fully traced and could also depend on it.")
 
 
 def main(argv=None):
