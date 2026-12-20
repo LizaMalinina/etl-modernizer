@@ -10,11 +10,12 @@ import sqlglot
 import yaml
 from sqlglot import exp
 
-from . import reconcile, sqlx, standin
+from . import reconcile, sqlx, ssisexpr, standin
 from .dtsx import lookup_no_match
 from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
 
-AGG = {"1": "count({c})", "2": "count(*)", "3": "count(distinct {c})", "4": "sum({c})", "5": "avg({c})", "6": "min({c})", "7": "max({c})"}
+AGG = {"count": "count({c})", "count all": "count(*)", "count distinct": "count(distinct {c})", "sum": "sum({c})", "avg": "avg({c})",
+       "min": "min({c})", "max": "max({c})"}  # dtsx.Aggregation.function -> SQL
 DTYPES = {"i1": "smallint", "i2": "smallint", "i4": "int", "i8": "bigint", "r4": "float", "r8": "float", "numeric": "numeric(18,4)",
           "cy": "numeric(19,4)", "bool": "boolean", "dbDate": "date", "dbTimeStamp": "timestamp", "date": "timestamp"}
 RANK = {"auto": 0, "dropped": 0, "ingest": 1, "orchestration": 1, "review": 1, "manual": 2}
@@ -218,7 +219,7 @@ class Generator:
                 exprs, new, replaced = [], [], {}
 
                 def tr(name, raw):
-                    s, ok, why = sqlx.translate_expr_ex(raw, self.dialect)
+                    s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
                     if not ok:
                         notes.append(f"expression for {name} needs review ({'; '.join(why)}): {raw}")
                         rank[0] = 2
@@ -295,7 +296,7 @@ class Generator:
                 for o in c.outputs:
                     raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
                     if raw:
-                        s, ok, why = sqlx.translate_expr_ex(raw, self.dialect)
+                        s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
                         if not ok:
                             rank[0] = 2
                             notes.append(f"split condition '{o.name}' needs review ({'; '.join(why)}): {raw}")
@@ -305,15 +306,16 @@ class Generator:
                 return add(key, f"{c.name} {out or ''}", f"select *\nfrom {prev}\nwhere {where}", pcols)
             if c.kind == "aggregate":
                 groups, aggs = [], []
-                for o in c.outputs:
-                    for name, _dt, p in o.columns:
-                        m = re.search(r"Columns\[(.+?)\]\}?$", p.get("AggregationColumnId", ""))
-                        src = m.group(1) if m else name
-                        t = str(p.get("AggregationType", "0"))
-                        if t == "0":
-                            groups.append((src, name))
-                        else:
-                            aggs.append((AGG.get(t, "sum({c})").format(c=self.q(src)), name))
+                for agg in c.aggregations:
+                    source = agg.source or agg.column
+                    if agg.function == "group by":
+                        groups.append((source, agg.column))
+                    elif agg.function in AGG:
+                        aggs.append((AGG[agg.function].format(c=self.q(source)), agg.column))
+                    else:  # a function this tool does not know: say so, do not put a sum in its place
+                        aggs.append((f"null /* TODO aggregation {agg.function} of {source} */", agg.column))
+                        notes.append(f"aggregate '{c.name}': column {agg.column} uses an aggregation this tool does not know ({agg.function})")
+                        rank[0] = 2
                 sel = [f"{self.q(s)} as {self.q(n)}" if s != n else self.q(s) for s, n in groups] + [f"{a} as {self.q(n)}" for a, n in aggs]
                 sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {prev}" + ("\ngroup by " + ", ".join(self.q(s) for s, _ in groups) if groups else "")
                 return add(key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])

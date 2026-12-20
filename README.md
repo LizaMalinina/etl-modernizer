@@ -308,7 +308,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q                  # 222 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q                  # 227 tests, including the real-package fixtures and a dbt build of their SQL
 pytest -q -m "not slow"    # the same without the dbt build: about a quarter of the time
 tools/run_demo.sh          # assess the sample estate, generate for DuckDB, build with dbt
 ```

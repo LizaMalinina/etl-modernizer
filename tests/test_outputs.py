@@ -157,19 +157,47 @@ def test_a_merge_join_keeps_its_join_type_and_is_never_called_done():
     assert model["rank"] == 2 and any("join keys come from the upstream sort order" in note for note in model["notes"])
 
 
-def test_an_aggregate_becomes_a_group_by_with_the_right_functions():
-    aggregate = flow_component("Totals", "aggregate", outs=[
-        ("Region", {"AggregationType": "0", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[Region]}"}),
-        ("Total", {"AggregationType": "4", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[Amount]}"}),
-        ("Orders", {"AggregationType": "1", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[OrderID]}"})])
+AGGREGATE_XML = r"""<component refId="P\F\Agg" componentClassID="Microsoft.Aggregate" name="Agg"><properties/>
+  <inputs><input name="In"><inputColumns>
+    <inputColumn refId="P\F\Agg.Inputs[In].Columns[Region]" cachedName="Region" lineageId="P\F\S.Outputs[Out].Columns[Region]"/>
+    <inputColumn refId="P\F\Agg.Inputs[In].Columns[Amount]" cachedName="Amount" lineageId="P\F\S.Outputs[Out].Columns[Amount]"/>
+  </inputColumns></input></inputs>
+  <outputs><output name="Out"><outputColumns>
+    <outputColumn name="Region" dataType="wstr" length="20"><properties><property name="AggregationColumnId">#{P\F\Agg.Inputs[In].Columns[Region]}</property><property name="AggregationType">0</property></properties></outputColumn>
+    <outputColumn name="Total" dataType="numeric" precision="18" scale="2"><properties><property name="AggregationColumnId">#{P\F\Agg.Inputs[In].Columns[Amount]}</property><property name="AggregationType">4</property></properties></outputColumn>
+    <outputColumn name="Rows" dataType="i4"><properties><property name="AggregationColumnId">0</property><property name="AggregationType">2</property></properties></outputColumn>
+    <outputColumn name="Odd" dataType="i4"><properties><property name="AggregationColumnId">#{P\F\Agg.Inputs[In].Columns[Amount]}</property><property name="AggregationType">42</property></properties></outputColumn>
+  </outputColumns></output></outputs></component>"""
+
+
+def parsed_aggregate():
+    import xml.etree.ElementTree as ET
+
+    from modernizer.dtsx import _component
+    return _component(ET.fromstring(AGGREGATE_XML))
+
+
+def test_the_parser_states_what_an_aggregate_computes():
+    from modernizer.dtsx import Aggregation, ColumnType
+    aggregate = parsed_aggregate()
+    assert aggregate.aggregations == [
+        Aggregation("Out", "Region", "group by", "Region"), Aggregation("Out", "Total", "sum", "Amount"),
+        Aggregation("Out", "Rows", "count all", ""), Aggregation("Out", "Odd", "unknown (42)", "Amount")]
+    assert aggregate.stated_type("Out", "Total") == ColumnType("numeric", precision=18, scale=2)
+
+
+def test_an_aggregate_becomes_a_group_by_and_an_unknown_function_is_not_replaced_by_a_sum():
+    aggregate = parsed_aggregate()
+    aggregate.ref = aggregate.name = "Totals"
     model = mart_of(
-        flow_component("Sales", "source", {"OpenRowset": "[stg].[Sales]"}, outs=[("Region", {}), ("Amount", {}), ("OrderID", {})]),
+        flow_component("Sales", "source", {"OpenRowset": "[stg].[Sales]"}, outs=[("Region", {}), ("Amount", {})]),
         aggregate,
-        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactTotals]"}, ins=["Region", "Total", "Orders"],
-                       col_map=[("Region", "Region", "wstr"), ("Total", "Total", "numeric"), ("Orders", "Orders", "i4")]),
+        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactTotals]"}, ins=["Region", "Total", "Rows", "Odd"],
+                       col_map=[("Region", "Region", "wstr"), ("Total", "Total", "numeric"), ("Rows", "Rows", "i4"), ("Odd", "Odd", "i4")]),
         edges=[("Sales", "Out", "Totals"), ("Totals", "Out", "Dest")])
     sql = " ".join(" ".join(body.split()) for _name, body in model["ctes"])
-    assert "select Region, sum(Amount) as Total, count(OrderID) as Orders from sales group by Region" in sql
+    assert "select Region, sum(Amount) as Total, count(*) as Rows, null /* TODO aggregation unknown (42) of Amount */ as Odd from sales group by Region" in sql
+    assert model["rank"] == 2 and any("aggregation this tool does not know (unknown (42))" in note for note in model["notes"])
 
 
 def test_the_sample_estate_aggregate_is_generated(packages):

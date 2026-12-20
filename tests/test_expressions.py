@@ -2,7 +2,7 @@
 import duckdb
 import pytest
 
-from modernizer import sqlx
+from modernizer import sqlx, ssisexpr
 
 # Functions and casts that occur in the real packages under tests/fixtures/real and in the wider
 # corpus (LEFT, SUBSTRING, ISNULL, DATEADD, DATEPART, GETDATE, REPLICATE, FINDSTRING, DT_STR, DT_WSTR, DT_NTEXT).
@@ -32,7 +32,7 @@ CONFIDENT = [
 
 @pytest.mark.parametrize("expr,expected", CONFIDENT)
 def test_translated_with_confidence(expr, expected):
-    sql, ok = sqlx.ssis_expr(expr)
+    sql, ok = ssisexpr.ssis_expr(expr)
     assert (sql, ok) == (expected, True)
 
 
@@ -55,19 +55,19 @@ FLAGGED = [
 
 @pytest.mark.parametrize("expr,reason", FLAGGED)
 def test_flagged_with_a_reason(expr, reason):
-    _sql, ok, reasons = sqlx.translate_expr_ex(expr, "duckdb")
+    _sql, ok, reasons = ssisexpr.translate_expr_ex(expr, "duckdb")
     assert not ok and any(reason in r for r in reasons)
 
 
 def test_variables_become_dbt_vars_but_stay_flagged():
-    sql, ok, reasons = sqlx.translate_expr_ex("@[User::LoadId] + 1", "fabric")
+    sql, ok, reasons = ssisexpr.translate_expr_ex("@[User::LoadId] + 1", "fabric")
     assert "{{ var('user_load_id', 'null') }}" in sql and not ok and len(reasons) == 1
 
 
 @pytest.mark.parametrize("dialect", ["fabric", "snowflake", "duckdb", "databricks", "bigquery", "postgres"])
 def test_confident_expressions_rewrite_for_every_target(dialect):
     for expr, _expected in CONFIDENT:
-        sql, ok, reasons = sqlx.translate_expr_ex(expr, dialect)
+        sql, ok, reasons = ssisexpr.translate_expr_ex(expr, dialect)
         assert ok and sql, (dialect, expr, reasons)
 
 
@@ -89,28 +89,28 @@ def test_confident_expressions_run_on_duckdb_and_give_the_ssis_result():
         "LEN(TRIM(Name)) > 0 && !ISNULL(Name)": True,
     }
     for expr, want in expected.items():
-        sql, ok = sqlx.translate_expr(expr, "duckdb")
+        sql, ok = ssisexpr.translate_expr(expr, "duckdb")
         assert ok
         assert con.execute(f"select {sql} from t").fetchone()[0] == want, expr
-    shifted_sql, ok = sqlx.translate_expr('DATEADD("dd", Offset, OrderDate)', "duckdb")
+    shifted_sql, ok = ssisexpr.translate_expr('DATEADD("dd", Offset, OrderDate)', "duckdb")
     assert ok and str(con.execute(f"select cast({shifted_sql} as date) from t").fetchone()[0]) == "2024-03-12"
 
 
 def test_fabric_output_is_t_sql_not_postgres():
     """Confidence is per target: what is emitted for Fabric must be T-SQL, or be flagged."""
-    sql, ok = sqlx.translate_expr('DATEADD("dd", 1, OrderDate)', "fabric")
+    sql, ok = ssisexpr.translate_expr('DATEADD("dd", 1, OrderDate)', "fabric")
     assert ok and "DATEADD(DAY, 1, OrderDate)" in sql and "INTERVAL" not in sql.upper()
-    sql, ok = sqlx.translate_expr('DATEADD("Minute", -5, GETDATE())', "fabric")
+    sql, ok = ssisexpr.translate_expr('DATEADD("Minute", -5, GETDATE())', "fabric")
     assert ok and "DATEADD(MINUTE, -5, GETDATE())" in sql.upper()
-    sql, ok = sqlx.translate_expr('DATEADD("dd", Offset, OrderDate)', "fabric")
+    sql, ok = ssisexpr.translate_expr('DATEADD("dd", Offset, OrderDate)', "fabric")
     assert ok and "DATEADD(DAY, (Offset), OrderDate)" in sql
-    assert sqlx.translate_expr("(DT_WSTR,50)Name", "fabric") == ("CAST(Name AS VARCHAR(50))", True)
-    assert sqlx.translate_expr("(DT_NTEXT)Comment", "fabric") == ("CAST(Comment AS VARCHAR(MAX))", True)
-    _sql, ok, why = sqlx.translate_expr_ex("Qty > 1 ? TRUE : FALSE", "fabric")
+    assert ssisexpr.translate_expr("(DT_WSTR,50)Name", "fabric") == ("CAST(Name AS VARCHAR(50))", True)
+    assert ssisexpr.translate_expr("(DT_NTEXT)Comment", "fabric") == ("CAST(Comment AS VARCHAR(MAX))", True)
+    _sql, ok, why = ssisexpr.translate_expr_ex("Qty > 1 ? TRUE : FALSE", "fabric")
     assert not ok and any("no boolean values" in r for r in why)
-    assert sqlx.translate_expr_ex("Qty > 1 ? TRUE : FALSE", "duckdb")[1]
+    assert ssisexpr.translate_expr_ex("Qty > 1 ? TRUE : FALSE", "duckdb")[1]
     for expr, _expected in CONFIDENT:  # everything else still parses back as T-SQL
-        sql, ok, _why = sqlx.translate_expr_ex(expr, "fabric")
+        sql, ok, _why = ssisexpr.translate_expr_ex(expr, "fabric")
         if ok:
             import sqlglot
             sqlglot.parse_one(f"select {sql} as x", read="tsql")
