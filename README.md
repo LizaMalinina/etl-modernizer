@@ -1,13 +1,16 @@
 # etl-modernizer
 
-Point it at a folder of SSIS packages. In seconds it tells you how big the migration to dbt is,
-drafts the dbt project, and lists the cryptographic dependencies of the data platform.
+A command line tool that reads a folder of SSIS packages (`.dtsx`) and produces
+a migration assessment, a draft dbt project, reconciliation queries for
+cutover, and an inventory of the cryptographic dependencies of the
+connections.
 
 ```
 pip install -e ".[demo]"
 modernizer assess path/to/ssis --out out --target fabric
-open out/report.html
 ```
+
+Python 3.11 to 3.13 (tested on 3.11 and 3.13).
 
 ## What you get
 
@@ -15,8 +18,10 @@ open out/report.html
 | --- | --- |
 | `out/report.html` | One-page assessment: size, effort range, migration order, manual hotspots, lineage, crypto findings |
 | `out/dbt_project/` | Draft dbt project: sources, staging and mart models, tests, snapshots, `MIGRATION_NOTES.md` |
+| `out/reconciliation/` | Per model, a query for the old table; `RUNBOOK.md`; `models.csv` |
+| `out/dbt_project/analyses/reconciliation/` | Per model, the matching query for the new model |
 | `out/crypto_inventory.csv` | Every connection with its exposure and a priority |
-| `out/assessment.json` | Everything above as data, for your own reporting |
+| `out/assessment.json` | Everything above as data |
 | `out/lineage.mmd` | Table lineage as a Mermaid diagram |
 
 Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `duckdb`.
@@ -26,41 +31,154 @@ Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `d
 | SSIS | dbt |
 | --- | --- |
 | OLE DB / ADO.NET source (table or query) | `source()` or `ref()`, T-SQL transpiled to the target dialect |
-| Lookup | left join plus a `relationships` test |
-| Derived column, conditional split, data conversion | select expressions and where clauses (SSIS expressions translated, flagged when unsure) |
+| Lookup | join chosen from the package: inner join when unmatched rows are redirected, anti-join for the no-match output, left join plus a `relationships` test otherwise |
+| Derived column, conditional split, data conversion | select expressions and where clauses; SSIS expressions translated, flagged with a reason when not certain |
 | Aggregate, union all | group by, union all |
 | Slowly changing dimension | model plus dbt snapshot |
+| OLE DB destination | final select with the destination table's column names, from the destination's column mapping |
 | `INSERT ... SELECT`, `MERGE` in Execute SQL tasks | table or incremental model with a unique key |
 | "Insert only new keys" (`NOT EXISTS` against the target) | incremental model, anti-join removed |
 | Reject rows to a flat file | warn-level singular test |
 | Truncate, sort, multicast, row count | dropped, with the reason |
 | Execute Package, precedence constraints | replaced by the dbt DAG; listed for the scheduler |
 
-It also finds columns that other packages read from a table but that no data flow produces
-(identity keys, current-row flags created by old DDL) and says so instead of generating SQL that fails.
+It also finds columns that other packages read from a table but that no data
+flow produces (identity keys, current-row flags created by old DDL) and says so
+instead of generating SQL that fails.
 
-## What it does not do
+## What it does not convert
 
-- Script tasks, script components, stored procedures and OLE DB commands are counted and sized, not translated.
-- It reads package files only. Row volumes, runtimes and data quality are invisible to it.
-- Effort figures come from `effort.yml`. They are assumptions until calibrated on real projects.
-- Every generated model is a draft with a status (auto, review, manual) and a TODO list.
-- The live TLS scan must run on a machine with OpenSSL 3.5+, otherwise it reports "inconclusive" rather than guess.
+Each of these is counted, scored and listed as manual work. Nothing is skipped.
 
-## Honest status
+- Script tasks, script components, OLE DB commands, custom tasks and custom
+  pipeline components.
+- Stored procedures, whether called from an Execute SQL task or used as a data
+  flow source. Their bodies are not in the package. A source that calls a
+  procedure becomes a typed, empty placeholder so the rest of the model still
+  compiles.
+- Fuzzy Lookup, Term Extraction, Term Lookup, Data Mining Query, lookups
+  against a cache connection.
+- Tables or queries supplied by a variable or a property expression at run time.
+- Package files it cannot read: package format below 6 (SSIS 2005/2008),
+  encrypted packages, invalid XML.
 
-Built and tested on five synthetic packages in `samples/ssis`, modelled on the SSIS 2012+ file format.
-It has not yet been run on a real client estate; expect new component types and expression functions to appear there.
-Unknown items are scored as manual work, never silently skipped.
+No LLM is used anywhere.
 
-## Demo
+## Reconciliation
+
+For every model, `modernizer assess` writes a pair of queries that return the
+same rows on both sides: a row count, and per column a non-null count plus a
+sum (numbers), distinct count and total length (text) or first and last day
+(dates). Aggregates are used instead of a hash because hash functions and the
+text form of numbers and dates differ between SQL Server and the target.
 
 ```
-tools/run_demo.sh
+modernizer reconcile-diff old/fct_sales.csv new/fct_sales.csv --tolerance 0.01
 ```
 
-Generates the sample estate, writes the Fabric-target deliverable to `out/`, then generates the same project
-for DuckDB and builds it against tiny stand-in source databases to prove the SQL runs end to end.
+prints every check that differs and exits with status 1 if there is one. The
+cutover procedure is in [`src/modernizer/reconciliation-runbook.md`](src/modernizer/reconciliation-runbook.md),
+which is also written to `out/reconciliation/RUNBOOK.md`.
+
+## Status and evidence
+
+The tool was first built on five synthetic packages in `samples/ssis`. It has
+since been run on 137 real package files from four public repositories, all
+under the MIT licence:
+
+| Repository | Packages | What it is |
+|---|---|---|
+| microsoft/sql-server-samples | 1 | WideWorldImporters daily ETL (94 tasks) |
+| PacktPublishing/SQL-Server-2017-Integration-Services-Cookbook | 109 | book samples |
+| PacktPublishing/ETL-with-Azure-Cookbook | 20 | book samples |
+| PacktPublishing/Azure-Data-Engineering-Cookbook | 7 | book samples |
+
+105 of the 137 files are distinct; the rest are build copies or repeats across
+chapters. Results before and after the hardening work, from
+`tools/corpus_report.py`:
+
+| Measure | Before | After |
+|---|---|---|
+| Packages that run through parse, assess and generate without an exception | 137 of 137 | 137 of 137 |
+| Packages where every executable and component in the XML is accounted for | 131 of 137 | 137 of 137 |
+| Packages with at least one unrecognised task or component type | 39 | 0 |
+| Draft models marked AUTO although their SQL could not be parsed | 26 of 125 | 0 of 127 |
+| Repositories that run as one estate (all packages together) | 3 of 4 | 4 of 4 |
+| Data flow expressions translated with confidence | not comparable (see below) | 48 of 95 |
+
+What the real packages exposed:
+
+- Tasks inside event handlers and data flows of package format 6 were not
+  read at all.
+- Two packages with the same name in different folders crashed generation.
+- A data flow source that calls a stored procedure produced a model marked
+  AUTO with unparsed SQL in it.
+- Lookups were always a left join, whatever the package said about unmatched
+  rows.
+- A derived column that replaces a column in place lost its expression.
+- Project-level connection managers (`.conmgr`) were not read, so tables landed
+  in a catalog called `unknown`.
+- The old expression translator reported unknown functions as translated. The
+  new one is confident only when every function, cast and operator has a
+  checked mapping; its "before" figure is therefore not comparable. All 47
+  flagged expressions are flagged for one reason: they read an SSIS variable.
+
+15 of these packages are kept as test fixtures in `tests/fixtures/real`, with
+licences and attribution. `tools/fetch_real_packages.py` downloads the full set
+at pinned commits.
+
+## Limits that remain
+
+- **No client estate yet.** The real packages are vendor and book samples.
+  They are simpler and cleaner than production packages, and three of the four
+  repositories teach SSIS features one at a time. Expect new component types
+  and expression functions on a real estate.
+- **Effort figures are assumptions.** `effort.yml` holds starting values that
+  have not been calibrated against a finished migration. The weights added for
+  the new component and task types are estimates too.
+- **Procedure-driven estates score as mostly manual.** On the WideWorldImporters
+  ETL, 91 % of the points are manual, because its logic is in 53 stored
+  procedure calls that the package only invokes.
+- **Expression coverage is narrow.** The corpus has 95 data flow expressions
+  but only 15 distinct ones. Functions outside the tested list are flagged, not
+  guessed.
+- **Generated SQL was executed only for the synthetic estate.** The demo builds
+  the generated project on DuckDB. Models generated from the real packages were
+  written for DuckDB and Fabric but not run, because their source databases are
+  not available.
+- **Reconciliation queries were not run on SQL Server.** The old-side T-SQL is
+  tested by transpiling it to DuckDB. Models built from Execute SQL tasks have
+  no column types, so only non-null counts are compared for them.
+- **Package format 6 and 8 only** (SSIS 2012 and later). Older files are
+  reported as unreadable and scored as manual work.
+- **Control flow is not reproduced.** Loops, conditional precedence
+  constraints, event handlers and Expression tasks are listed for the
+  scheduler.
+- **File destinations are treated as reject files.** A real export to a file or
+  to blob storage becomes a warn-level test and needs an export job instead.
+- It reads package files only. Row volumes, runtimes and data quality are
+  invisible to it.
+- The live TLS scan must run on a machine with OpenSSL 3.5+, otherwise it
+  reports "inconclusive" rather than guess.
+- Python 3.10 is allowed by `pyproject.toml` but untested; the demo extra
+  needs 3.11.
+
+## Demo and tests
+
+```
+pytest -q            # 120 tests, including the real-package fixtures
+tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
+```
+
+The demo ends with `PASS=17 WARN=1`; the warning is the reject-row test firing
+on purpose. `.github/workflows/tests.yml` runs both on Python 3.11, 3.12 and
+3.13 for every pull request. The workflow has not run on GitHub yet, because
+the repository has not been pushed.
+
+```
+python tools/fetch_real_packages.py                    # download the 137 real packages
+python tools/corpus_report.py .cache/real_packages     # reproduce the table above
+```
 
 ## Crypto inventory alone
 
@@ -69,11 +187,14 @@ modernizer crypto --ssis path/to/ssis --data-lifetime lifetimes.yml --endpoints 
 ```
 
 Priority combines the weakness with how long the data must stay confidential:
-P0 is plaintext today, P1 is classical key exchange on data that must stay secret for 10+ years, P3 is authentication only.
+P0 is plaintext today, P1 is classical key exchange on data that must stay
+secret for 10+ years, P3 is authentication only.
 
 ## Next steps worth building
 
 1. Run on a real estate and calibrate `effort.yml`.
-2. LLM-assisted translation of script code and stored procedures, with the same review flags.
-3. Reconciliation queries: row counts and checksums old table versus new model.
+2. Parse stored procedure bodies when the database project or a schema export
+   is available, so procedure-driven estates can be sized.
+3. Column types for models built from Execute SQL tasks, to give their
+   reconciliation the same checks as data flow models.
 4. More inputs: Azure Data Factory pipelines, Informatica, ODI.
