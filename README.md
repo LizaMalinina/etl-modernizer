@@ -20,6 +20,7 @@ Python 3.11 to 3.13 (tested on 3.11 and 3.13).
 | `out/dbt_project/` | Draft dbt project: sources, one staging model per source table, intermediate and mart models, tests, snapshots, `MIGRATION_NOTES.md` |
 | `out/reconciliation/` | Per model, a query for the old table; `RUNBOOK.md`; `models.csv` |
 | `out/dbt_project/analyses/reconciliation/` | Per model, the matching query for the new model |
+| `out/column_lineage.csv` | Per target column: the source columns it is made from, the components that changed it, or why it could not be traced |
 | `out/crypto_inventory.csv` | Every connection with its exposure and a priority |
 | `out/assessment.json` | Everything above as data |
 | `out/lineage.mmd` | Table lineage as a Mermaid diagram |
@@ -89,6 +90,41 @@ either file has no `row_count` check (an empty or unreadable result). The
 tolerance applies to sums only. The
 cutover procedure is in [`src/modernizer/reconciliation-runbook.md`](src/modernizer/reconciliation-runbook.md),
 which is also written to `out/reconciliation/RUNBOOK.md`.
+
+## Column-level lineage
+
+SSIS identifies every pipeline column by the id of the output column that
+produced it, and every input column carries that id. The tool follows those
+ids from each destination column back through derived columns, conversions,
+lookups, unions, merge joins and sorts to the source component, and from there
+to the table column. Nothing is inferred from column names.
+
+```
+modernizer column-impact path/to/ssis AdventureWorksLTDW2012.SalesLT.Address.City
+1 target column(s) depend on AdventureWorksLTDW2012.SalesLT.Address.City:
+  AdventureWorksLTDW2012.Staging.StgAddress.City
+```
+
+Each row of `column_lineage.csv` has a kind:
+
+| Kind | Meaning |
+|---|---|
+| copied, renamed | one source column, unchanged |
+| derived | computed, converted, looked up, or made from several columns |
+| constant | not made from any column (a literal or an SSIS variable) |
+| procedure | ends at the result of a stored procedure, which the package does not open |
+| partial, unresolved | some or all of the chain could not be followed; the note names the component |
+
+On the 105 distinct real packages there are 993 target columns: 655 (65 %)
+trace to source columns or are constants, 302 (30 %) end at a stored procedure
+result, and 36 (4 %) are partly or fully unresolved. The unresolved ones are
+behind script components, custom components, fuzzy lookups, text mining
+components, cache lookups, MERGE statements and two incomplete packages.
+
+Not traced: the columns of MERGE statements, columns a script or custom
+component computes, and a query column that cannot be tied to one table. The
+synthetic sample packages record no column mappings, so their data flows are
+reported as unresolved; only their INSERT ... SELECT statements are traced.
 
 ## Status and evidence
 
@@ -218,7 +254,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q            # 159 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q            # 169 tests, including the real-package fixtures and a dbt build of their SQL
 tools/run_demo.sh    # assess the sample estate, generate for DuckDB, build with dbt
 ```
 

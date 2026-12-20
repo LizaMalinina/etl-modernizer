@@ -12,6 +12,7 @@ output sides.
 | Output adapter | Writes the dbt project | `dbtgen.py` (`write`) |
 | Output adapter | Writes reconciliation queries and the runbook | `reconcile.py` |
 | Output adapter | Creates stand-in source tables | `standin.py` |
+| Core | Follows lineage ids from destination columns to source columns | `collineage.py` |
 | Output adapter | Writes the HTML report and the crypto inventory | `report.py`, `crypto.py` |
 | Driver | Command line | `cli.py` |
 

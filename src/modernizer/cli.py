@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from . import crypto, procs, reconcile
+from . import collineage, crypto, procs, reconcile
 from .assess import assess, mermaid
 from .dbtgen import Generator
 from .dtsx import parse_folder
@@ -35,6 +35,9 @@ def cmd_assess(a):
     gen = Generator(packages, result, a.target).run()
     gen.write(proj)
     recon = reconcile.write(gen, proj, out / "reconciliation")
+    col_rows = collineage.column_lineage(packages)
+    collineage.write_csv(col_rows, out / "column_lineage.csv")
+    col = collineage.summary(col_rows)
     lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text(encoding="utf-8")) if a.data_lifetime else {}
     endpoints = (yaml.safe_load(Path(a.endpoints).read_text(encoding="utf-8")) or {}).get("endpoints", []) if a.endpoints else []
     rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
@@ -44,6 +47,7 @@ def cmd_assess(a):
     dump = {k: result[k] for k in ("totals", "packages", "items", "edges", "waves", "orchestrators", "hotspots", "effort")}
     dump["models"] = [{k: m[k] for k in ("name", "folder", "package", "task", "table", "rank", "notes")} for m in gen.models]
     dump["crypto"] = rows
+    dump["column_lineage"] = {"summary": col, "columns": col_rows}
     (out / "assessment.json").write_text(json.dumps(dump, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
     t = result["totals"]
     print(f"{t['packages']} packages, {t['tasks']} tasks, {t['points']} complexity points")
@@ -51,6 +55,8 @@ def cmd_assess(a):
     print(f"estimated effort: {t['hours_low']}-{t['hours_high']} hours ({t['days_low']}-{t['days_high']} days); manual baseline {t['manual_baseline_hours']} hours")
     print(f"{len(gen.models)} draft models in {proj}")
     print(f"reconciliation: {len(recon)} query pairs and a runbook in {out / 'reconciliation'}")
+    print(f"column lineage: {col['columns']} target columns, {col['traced_to_source_columns']} traced to source columns, "
+          f"{col['ends_at_procedure']} end at a stored procedure, {col['partly_unresolved'] + col['unresolved']} partly or fully unresolved")
     print(f"crypto inventory: {len(rows)} entries, " + ", ".join(f"{p}: {sum(1 for r in rows if r['priority'] == p)}" for p in ("P0", "P1", "P2", "P2?", "P3") if any(r['priority'] == p for r in rows)))
     print(f"report: {out / 'report.html'}")
 
@@ -93,6 +99,13 @@ def cmd_reconcile_queries(a):
     print(f"wrote {out / 'old.sql'} (T-SQL, {a.old_table}) and {out / 'new.sql'} ({a.target}, {a.new_table}); {len(cols)} columns")
 
 
+def cmd_column_impact(a):
+    hits = collineage.impact(collineage.column_lineage(parse_folder(a.folder)), a.column)
+    print(f"{len(hits)} target column(s) depend on {a.column}:")
+    for table, column in hits:
+        print(f"  {table}.{column}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="modernizer", description="Assess an SSIS estate and draft its dbt replacement.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -121,6 +134,10 @@ def main(argv=None):
     q.add_argument("--target", default="fabric", choices=TARGETS)
     q.add_argument("--out", default="reconciliation")
     q.set_defaults(func=cmd_reconcile_queries)
+    i = sub.add_parser("column-impact", help="list the target columns that are made from a source column")
+    i.add_argument("folder")
+    i.add_argument("column", help="catalog.schema.table.column, as written in column_lineage.csv")
+    i.set_defaults(func=cmd_column_impact)
     d = sub.add_parser("reconcile-diff", help="compare the saved results of an old-side and a new-side reconciliation query")
     d.add_argument("old", help="CSV with check_name, check_value from the old table")
     d.add_argument("new", help="CSV with check_name, check_value from the new model")
