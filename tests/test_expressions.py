@@ -7,8 +7,8 @@ from modernizer import sqlx
 # Functions and casts that occur in the real packages under tests/fixtures/real and in the wider
 # corpus (LEFT, SUBSTRING, ISNULL, DATEADD, DATEPART, GETDATE, REPLICATE, FINDSTRING, DT_STR, DT_WSTR, DT_NTEXT).
 CONFIDENT = [
-    ('(DT_WSTR,50)(FirstName + " " + LastName)', "cast((FirstName || ' ' || LastName) as varchar)"),
-    ("(DT_STR,3,1252)CountryCode", "cast(CountryCode as varchar)"),
+    ('(DT_WSTR,50)(FirstName + " " + LastName)', "cast((FirstName || ' ' || LastName) as varchar(50))"),
+    ("(DT_STR,3,1252)CountryCode", "cast(CountryCode as varchar(3))"),
     ("(DT_NTEXT)Comment", "cast(Comment as varchar)"),
     ("LEFT(PostalCode, 5)", "left(PostalCode, 5)"),
     ("SUBSTRING([Product Number], 1, 2)", 'substring("Product Number", 1, 2)'),
@@ -20,6 +20,8 @@ CONFIDENT = [
     ('REPLICATE("0", 3) + Code', "repeat('0', 3) || Code"),
     ('FINDSTRING(Email, "@", 1)', "strpos(Email, '@')"),
     ("REPLACENULL(Qty, 0) * UnitPrice", "coalesce(Qty, 0) * UnitPrice"),
+    ("Total / 2.0", "Total / 2.0"),
+    ("- -Qty", "-(-Qty)"),
     ("LEN(TRIM(Name)) > 0 && !ISNULL(Name)", "length(TRIM(Name)) > 0 and not (Name is null)"),
     ("(DT_NUMERIC,18,2)(Qty * 1.5)", "cast((Qty * 1.5) as numeric(18,2))"),
     ("NULL(DT_I4)", "cast(null as int)"),
@@ -45,6 +47,7 @@ FLAGGED = [
     ('DATEDIFF("dd", StartDate, EndDate)', "function DATEDIFF has no verified translation"),
     ("(DT_GUID)Id", "cast to DT_GUID has no verified translation"),
     ("Flags & 4", "bitwise operator &"),
+    ("Qty / Units", "drops the remainder in SSIS"),
     ("Qty +", "could not be parsed"),
     ("Qty $ 2", "could not be read"),
 ]
@@ -91,3 +94,35 @@ def test_confident_expressions_run_on_duckdb_and_give_the_ssis_result():
         assert con.execute(f"select {sql} from t").fetchone()[0] == want, expr
     shifted_sql, ok = sqlx.translate_expr('DATEADD("dd", Offset, OrderDate)', "duckdb")
     assert ok and str(con.execute(f"select cast({shifted_sql} as date) from t").fetchone()[0]) == "2024-03-12"
+
+
+def test_fabric_output_is_t_sql_not_postgres():
+    """Confidence is per target: what is emitted for Fabric must be T-SQL, or be flagged."""
+    sql, ok = sqlx.translate_expr('DATEADD("dd", 1, OrderDate)', "fabric")
+    assert ok and "DATEADD(DAY, 1, OrderDate)" in sql and "INTERVAL" not in sql.upper()
+    sql, ok = sqlx.translate_expr('DATEADD("Minute", -5, GETDATE())', "fabric")
+    assert ok and "DATEADD(MINUTE, -5, GETDATE())" in sql.upper()
+    sql, ok = sqlx.translate_expr('DATEADD("dd", Offset, OrderDate)', "fabric")
+    assert ok and "DATEADD(DAY, (Offset), OrderDate)" in sql
+    assert sqlx.translate_expr("(DT_WSTR,50)Name", "fabric") == ("CAST(Name AS VARCHAR(50))", True)
+    assert sqlx.translate_expr("(DT_NTEXT)Comment", "fabric") == ("CAST(Comment AS VARCHAR(MAX))", True)
+    _sql, ok, why = sqlx.translate_expr_ex("Qty > 1 ? TRUE : FALSE", "fabric")
+    assert not ok and any("no boolean values" in r for r in why)
+    assert sqlx.translate_expr_ex("Qty > 1 ? TRUE : FALSE", "duckdb")[1]
+    for expr, _expected in CONFIDENT:  # everything else still parses back as T-SQL
+        sql, ok, _why = sqlx.translate_expr_ex(expr, "fabric")
+        if ok:
+            import sqlglot
+            sqlglot.parse_one(f"select {sql} as x", read="tsql")
+
+
+def test_type_names_are_rendered_for_the_target():
+    assert sqlx.render_type("boolean", "fabric") == "BIT" and sqlx.render_type("varchar", "fabric") == "VARCHAR(MAX)"
+    assert sqlx.render_type("timestamp", "fabric").startswith("DATETIME2") and sqlx.render_type("varchar", "duckdb") == "TEXT"
+    assert sqlx.render_type("numeric(18,4)", "snowflake").replace(" ", "") in ("DECIMAL(18,4)", "NUMERIC(18,4)")
+
+
+def test_identifiers_that_need_quotes_are_recognised():
+    assert sqlx.is_plain_identifier("OrderID") and sqlx.is_plain_identifier("amount_eur")
+    for name in ("From", "Order", "Group", "Line Total", "1st", "Größe"):
+        assert not sqlx.is_plain_identifier(name), name

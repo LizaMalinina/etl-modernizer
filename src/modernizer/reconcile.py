@@ -22,6 +22,8 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 
+from .sqlx import is_plain_identifier
+
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
 TEXT = {"str", "wstr"}
 DATE = {"dbDate", "dbTimeStamp", "dbTimeStamp2", "date", "dbTimeStampOffset"}
@@ -89,7 +91,7 @@ def new_query(model, columns, dialect, relation=None):
     ref = "zzrefmodelzz"
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {ref}"]
     for col, dtype in columns:
-        ident = exp.to_identifier(col, quoted=not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col)).sql(dialect="postgres")
+        ident = exp.to_identifier(col, quoted=not is_plain_identifier(col)).sql(dialect="postgres")
         for check, _old, new in _checks(col, type_class(dtype)):
             literal = check.replace("'", "''")
             parts.append(f"select '{literal}', cast({new.format(c=ident)} as varchar(60)) from {ref}")
@@ -166,10 +168,15 @@ def write(gen, project_dir, out_dir):
         head = f"-- Reconciliation for {m['name']} against {m['table']} (columns {basis}).\n"
         (out_dir / "old" / f"{m['name']}.sql").write_text(
             head + "-- Run on the old SQL Server and save the result as old/" + m["name"] + ".csv.\n" + old_query(m["table"], cols), encoding="utf-8")
-        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").write_text(
-            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m["name"] + ".csv.\n"
-            + new_query(m["name"], cols, gen.dialect), encoding="utf-8")
         caveats = []
+        try:
+            new_sql = new_query(m["name"], cols, gen.dialect)
+        except Exception as e:  # one odd column name must not stop the whole assessment
+            new_sql = new_query(m["name"], [], gen.dialect)
+            caveats.append(f"new-side query has the row count only: its column checks could not be written ({type(e).__name__})")
+        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").write_text(
+            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m["name"] + ".csv.\n" + new_sql,
+            encoding="utf-8")
         if m["rank"] == 2:
             caveats.append("model needs manual work: expect differences until its TODOs are resolved")
         if m.get("gap_cols"):
@@ -186,7 +193,7 @@ def write(gen, project_dir, out_dir):
 
 
 def runbook():
-    """The cutover runbook shipped with the package (docs/reconciliation-runbook.md in the repository)."""
+    """The cutover runbook shipped with the package (src/modernizer/reconciliation-runbook.md in the repository)."""
     return (Path(__file__).parent / "reconciliation-runbook.md").read_text(encoding="utf-8")
 
 
@@ -195,30 +202,37 @@ def _norm(value):
     if v.upper() in ("", "NULL", "NONE"):
         return None
     try:
-        return Decimal(v)
+        d = Decimal(v)
     except InvalidOperation:
         return v
+    return d if d.is_finite() else v
 
 
 def read_result(path):
     """{check_name: value} from a CSV with the two result columns (header optional)."""
+    raw = Path(path).read_bytes()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    delimiter = max(",;\t|", key=first.count) if first else ","  # sqlcmd, SSMS and client tools export differently
     out = {}
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        for row in csv.reader(f):
-            if len(row) >= 2 and row[0].strip().lower() != "check_name":
-                out[row[0].strip()] = row[1]
+    for row in csv.reader(text.splitlines(), delimiter=delimiter):
+        if len(row) >= 2 and row[0].strip().lower() != "check_name":
+            out[row[0].strip()] = row[1]
     return out
 
 
 def diff(old, new, tolerance=Decimal("0")):
-    """Compare two {check: value} results. Returns [(check, old, new)] for every difference."""
+    """Compare two {check: value} results. Returns [(check, old, new)] for every difference.
+
+    The tolerance applies to sums only. Counts, lengths and dates must be equal.
+    """
     out = []
     for check in sorted(set(old) | set(new)):
         a, b = _norm(old.get(check)), _norm(new.get(check))
         if check not in old or check not in new:
             out.append((check, old.get(check, "<missing>"), new.get(check, "<missing>")))
         elif isinstance(a, Decimal) and isinstance(b, Decimal):
-            if abs(a - b) > tolerance:
+            if abs(a - b) > (tolerance if check.endswith(".sum") else 0):
                 out.append((check, old[check], new[check]))
         elif a != b:
             out.append((check, old[check], new[check]))

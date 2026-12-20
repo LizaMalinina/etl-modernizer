@@ -89,7 +89,7 @@ def test_gap_columns_detected(estate):
     ('Status == "A" ? 1 : 0', "case when Status = 'A' then 1 else 0 end"),
     ("ISNULL(CustomerKey) || ISNULL(ProductKey)", "(CustomerKey is null) or (ProductKey is null)"),
     ("(DT_I4)(YEAR(d) * 100)", "cast((YEAR(d) * 100) as int)"),
-    ('(DT_WSTR,10)Code + "-X"', "cast(Code as varchar) || '-X'"),
+    ('(DT_WSTR,10)Code + "-X"', "cast(Code as varchar(10)) || '-X'"),
 ])
 def test_ssis_expressions(expr, expected):
     sql, ok = sqlx.ssis_expr(expr)

@@ -15,12 +15,46 @@ def snake(s):
     return s or "x"
 
 
+RESERVED = frozenset("""all alter and as asc between by case check column constraint create current_date current_time
+    current_timestamp default delete desc distinct drop else end exists foreign from full grant group having in index inner insert
+    into is join key left like limit not null on or order outer primary references right select set table then to top union unique
+    update user values when where with""".split())
+
+
+def is_plain_identifier(name):
+    """True when a name can be written without quotes: letters, digits, underscore, and not a reserved word."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or "") or name.lower() in RESERVED:
+        return False
+    try:
+        tree = sqlglot.parse_one(f"select {name} from t")
+    except Exception:
+        return False
+    first = tree.expressions[0] if isinstance(tree, exp.Select) and tree.expressions else None
+    return isinstance(first, exp.Column) and first.name.lower() == name.lower() and not first.table and tree.find(exp.From) is not None
+
+
+def render_type(sql_type, dialect):
+    """A generic type name ('varchar(50)', 'boolean', 'timestamp') as the target dialect writes it."""
+    try:
+        dt = exp.DataType.build(sql_type, dialect="postgres")
+    except Exception:
+        return sql_type
+    if dialect in ("tsql", "fabric") and dt.is_type(*exp.DataType.TEXT_TYPES) and not dt.expressions:
+        return "VARCHAR(MAX)"  # a bare varchar is 30 characters in a T-SQL cast
+    return dt.sql(dialect=dialect)
+
+
 def norm_table(raw, default_schema="dbo"):
     """'[dw].[DimCustomer]' -> 'dw.DimCustomer' (schema.table, original case)."""
     parts = [p.strip('[]"` ') for p in re.split(r"\.(?![^\[]*\])", raw.strip()) if p.strip('[]"` ')]
     if len(parts) == 1:
         return f"{default_schema}.{parts[0]}"
     return ".".join(parts[-2:])
+
+
+def _is_temp(t: exp.Table):
+    """#temp tables and @table variables: working storage of a batch, never a source."""
+    return t.name.startswith(("#", "@")) or t.sql("tsql").lstrip("[").startswith(("#", "@"))
 
 
 def _tname(t: exp.Table):
@@ -36,7 +70,7 @@ def classify(sql):
         return [("unparsed", None, [], None, sql)]
     for s in stmts:
         cte_names = {c.alias for c in s.find_all(exp.CTE)}
-        tables = [_tname(t) for t in s.find_all(exp.Table) if t.name and t.name not in cte_names]
+        tables = [_tname(t) for t in s.find_all(exp.Table) if t.name and t.name not in cte_names and not _is_temp(t)]
         if isinstance(s, exp.TruncateTable):
             out.append(("truncate", None, [], s, s.sql("tsql")))
         elif isinstance(s, exp.Delete):
@@ -62,12 +96,15 @@ def classify(sql):
 
 def source_kind(sql):
     """How a data flow source query can be handled: 'query', 'proc' (stored procedure call) or 'unparsed'."""
-    if re.match(r"\s*(?:exec|execute)\b", sql or "", flags=re.I):
-        return "proc"
+    if re.search(r"(?:^|;)\s*(?:exec|execute)\b", sql or "", flags=re.I):
+        return "proc"  # also "SET NOCOUNT ON; EXEC dbo.p ?"
     try:
-        tree = sqlglot.parse_one(sql, read="tsql")
+        statements = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
     except Exception:
         return "unparsed"
+    if len(statements) != 1:
+        return "unparsed"  # a batch (DECLARE ...; SELECT ...) cannot sit inside a model as it is
+    tree = statements[0]
     if isinstance(tree, (exp.Execute, exp.Command)):
         return "proc"
     return "query" if isinstance(tree, (exp.Select, exp.Union)) or tree.find(exp.Select) is not None else "unparsed"
@@ -79,7 +116,7 @@ def source_tables(sql):
     except Exception:
         return []
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
-    return sorted({_tname(t) for t in tree.find_all(exp.Table) if t.name and t.name not in ctes})
+    return sorted({_tname(t) for t in tree.find_all(exp.Table) if t.name and t.name not in ctes and not _is_temp(t)})
 
 
 _TEXT_FUNCS = (exp.Upper, exp.Lower, exp.Trim, exp.Substring, exp.Left, exp.Right, exp.Concat, exp.DPipe)
@@ -154,13 +191,19 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
     for t in list(tree.find_all(exp.Table)):
         if not t.name or t.name in ctes:
             continue
+        if _is_temp(t):
+            notes.append(f"could not transpile: temporary table {t.sql('tsql')} has no place in a model")
+            continue
+        if t.this is not None and not isinstance(t.this, exp.Identifier):
+            notes.append(f"could not transpile: {t.sql('tsql')[:60]} is a table-valued function or expression, not a table")
+            continue
         key = f"zzref{len(mapping)}zz"
         mapping[key] = resolver(_tname(t))
-        new = exp.Table(this=exp.to_identifier(key))
-        alias = t.args.get("alias")
-        if alias is not None:
-            new.set("alias", alias.copy())
-        else:
+        new = t.copy()  # keeps PIVOT, TABLESAMPLE, hints and the alias
+        new.set("this", exp.to_identifier(key))
+        new.set("db", None)
+        new.set("catalog", None)
+        if new.args.get("alias") is None:
             # keep the table's own name as alias, so that columns written as Table.Column still resolve
             new.set("alias", exp.TableAlias(this=exp.to_identifier(t.name)))
         t.replace(new)
@@ -219,7 +262,11 @@ def translate_expr_ex(expr, dialect):
     """As translate_expr, plus the reasons why the result is not confident."""
     sql, reasons, variables = _ExprParser(expr).translate()
     try:
-        sql = sqlglot.transpile(sql, read="postgres", write=dialect)[0]
+        tree = sqlglot.parse_one(sql, read="postgres")
+        if dialect in ("tsql", "fabric"):
+            tree, extra = _for_tsql(tree)
+            reasons = reasons + [r for r in extra if r not in reasons]
+        sql = tree.sql(dialect=dialect)
     except Exception:
         reasons = reasons + [f"could not be rewritten for {dialect}"]
     for token, name in variables.items():
@@ -227,8 +274,44 @@ def translate_expr_ex(expr, dialect):
     return sql, not reasons, reasons
 
 
+def _interval_parts(node):
+    """(amount as text, unit) of an INTERVAL literal, or None."""
+    if not isinstance(node, exp.Interval):
+        return None
+    text = node.this.name if node.this is not None else ""
+    unit = node.unit.name if node.args.get("unit") is not None else ""
+    m = re.fullmatch(r"(-?\d+)\s*([A-Za-z]*)", text.strip())
+    if not m or not (unit or m.group(2)):
+        return None
+    return m.group(1), (unit or m.group(2)).upper()
+
+
+def _for_tsql(tree):
+    """Rewrite what T-SQL cannot say as written. Returns (tree, reasons it is still not safe)."""
+    reasons = []
+
+    def fix(node):
+        if isinstance(node, exp.Add):
+            parts = _interval_parts(node.expression)
+            if parts:  # d + interval '5 day' -> DATEADD(DAY, 5, d)
+                return exp.DateAdd(this=node.this, expression=exp.Literal.number(parts[0]), unit=exp.var(parts[1]))
+            mul = node.expression
+            if isinstance(mul, exp.Mul) and _interval_parts(mul.expression):  # d + (n) * interval '1 day'
+                return exp.DateAdd(this=node.this, expression=mul.this, unit=exp.var(_interval_parts(mul.expression)[1]))
+        if isinstance(node, (exp.Cast, exp.TryCast)) and node.to.is_type(*exp.DataType.TEXT_TYPES) and not node.to.expressions:
+            node.set("to", exp.DataType.build("VARCHAR(MAX)", dialect="tsql"))
+        return node
+
+    tree = tree.transform(fix)
+    if tree.find(exp.Boolean) is not None:
+        reasons.append("TRUE / FALSE as a value: T-SQL has no boolean values, use 1 / 0 or a bit")
+    if tree.find(exp.Interval) is not None:
+        reasons.append("interval arithmetic that could not be turned into DATEADD")
+    return tree, reasons
+
+
 def ssis_expr(expr):
-    """SSIS expression -> generic SQL. Returns (sql, confident)."""
+    """SSIS expression -> generic, PostgreSQL-flavoured SQL, before any target dialect is applied. Returns (sql, confident)."""
     sql, reasons, variables = _ExprParser(expr).translate()
     for token, name in variables.items():
         sql = sql.replace(token, "{{ var('%s', 'null') }}" % name)
@@ -352,6 +435,8 @@ class _ExprParser:
             elif op in ("||", "&&", "==", "!=", "<", ">", "<=", ">="):
                 kind = "bool"
             else:
+                if op == "/" and not re.search(r"\d\.\d|numeric\(|as (real|float)", f"{left} {right}"):
+                    self.flag("'/' between whole numbers drops the remainder in SSIS but not on every target: confirm the operand types")
                 kind = "num"
             left = f"{left} {sql_op} {right}"
         return left, kind
@@ -364,7 +449,7 @@ class _ExprParser:
         if kind == "op" and text == "-":
             self.take()
             operand, k = self.unary()
-            return f"-{operand}", k or "num"
+            return (f"-({operand})" if operand.startswith("-") else f"-{operand}"), k or "num"
         if kind == "op" and text == "!":
             self.take()
             operand, _k = self.unary()
@@ -394,6 +479,8 @@ class _ExprParser:
             self.flag(f"cast to {name} has no verified translation")
             return f"cast({operand} as varchar)", None
         sql_type, kind = _CAST_TYPES[name]
+        if name in ("DT_STR", "DT_WSTR") and args and args[0].isdigit():
+            sql_type = f"varchar({args[0]})"  # the cast truncates to this length in SSIS
         return f"cast({operand} as {sql_type})", kind
 
     def primary(self):

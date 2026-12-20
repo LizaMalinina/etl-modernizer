@@ -47,13 +47,17 @@ class Generator:
 
     def q(self, name):
         """Column name as it must be written in the target dialect (quoted when it is not a plain identifier)."""
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
+        if sqlx.is_plain_identifier(name or ""):
             return name
         return exp.to_identifier(name or "", quoted=True).sql(dialect=self.dialect)
 
+    def sqltype(self, ssis_type):
+        """Target-dialect type for an SSIS column type; text when the type is unknown."""
+        return sqlx.render_type(DTYPES.get(ssis_type, "varchar"), self.dialect)
+
     def placeholder(self, cols, comment):
         """A CTE body with the right column names and types and no rows."""
-        body = ",\n".join(f"cast(null as {DTYPES.get(dt, 'varchar')}) as {self.q(n)}" for n, dt in cols) or "1 as todo_missing_columns"
+        body = ",\n".join(f"cast(null as {self.sqltype(dt)}) as {self.q(n)}" for n, dt in cols) or "1 as todo_missing_columns"
         return f"-- TODO {comment}\nselect\n{ind(body)}\nfrom (select 1 as one) as todo\nwhere 1 = 0"
 
     # ------------------------------------------------------------ resolving
@@ -132,7 +136,10 @@ class Generator:
             return n
 
         def add(key, name, sql, cols):
-            n = uniq(sqlx.snake(name))
+            n = sqlx.snake(name)
+            if not sqlx.is_plain_identifier(n):  # a CTE name must not start with a digit or be a reserved word
+                n = f"step_{n}"
+            n = uniq(n)
             ctes.append((n, sql))
             names[key], cols_of[n] = n, cols
             return n
@@ -286,16 +293,16 @@ class Generator:
                         if t == "0":
                             groups.append((src, name))
                         else:
-                            aggs.append(AGG.get(t, "sum({c})").format(c=src) + f" as {name}")
-                sel = [f"{s} as {n}" if s != n else s for s, n in groups] + aggs
-                sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {prev}" + ("\ngroup by " + ", ".join(s for s, _ in groups) if groups else "")
-                return add(key, c.name, sql, [n for _s, n in groups] + [a.rsplit(" as ", 1)[1] for a in aggs])
+                            aggs.append((AGG.get(t, "sum({c})").format(c=self.q(src)), name))
+                sel = [f"{self.q(s)} as {self.q(n)}" if s != n else self.q(s) for s, n in groups] + [f"{a} as {self.q(n)}" for a, n in aggs]
+                sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {prev}" + ("\ngroup by " + ", ".join(self.q(s) for s, _ in groups) if groups else "")
+                return add(key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])
             if c.kind == "convert":
                 ex, new = [], []
                 for o in c.outputs:
                     for name, dt, p in o.columns:
                         m = re.search(r"Columns\[(.+?)\]\}?$", p.get("SourceInputColumnLineageID", ""))
-                        ex.append(f"cast({m.group(1) if m else name} as {DTYPES.get(dt, 'varchar')}) as {name}")
+                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt)}) as {self.q(name)}")
                         new.append(name)
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "union":
@@ -310,7 +317,7 @@ class Generator:
                             mapping[hit.group(1)] = nm
                     if out_cols and mapping:
                         sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
-                               else f"cast(null as {DTYPES.get(dt, 'varchar')}) as {self.q(nm)}" for nm, dt in out_cols]
+                               else f"cast(null as {self.sqltype(dt)}) as {self.q(nm)}" for nm, dt in out_cols]
                         branches.append("select\n" + ind(",\n".join(sel)) + f"\nfrom {u}")
                     else:
                         mapped_all = False
@@ -340,7 +347,7 @@ class Generator:
             # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
             have = {x.lower() for x in pcols or []}
             added = list(dict.fromkeys((nm, dt) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
-            extra = "".join(f",\n    cast(null as {DTYPES.get(dt, 'varchar')}) as {self.q(nm)}" for nm, dt in added)
+            extra = "".join(f",\n    cast(null as {self.sqltype(dt)}) as {self.q(nm)}" for nm, dt in added)
             if added:
                 notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt in added)}: emitted as nulls")
             return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
@@ -360,8 +367,14 @@ class Generator:
                 up = task.dataflow.upstream(w.comp_ref)
                 a, o = up[0] if up else (None, None)
                 if a is None:
-                    continue
-                ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
+                    # nothing feeds this destination in the package: keep the model, so that readers of the table still resolve
+                    dest = task.dataflow.components[w.comp_ref]
+                    expected = [(e, dt) for _p, e, dt in dest.col_map]
+                    ctes = [("todo_no_input", self.placeholder(expected, f"destination '{dest.name}' has no input in the package"))]
+                    notes = [f"destination '{dest.name}' has no input in the package: connect it to a source"]
+                    last, cols, tests, rank, extras = "todo_no_input", [e for e, _dt in expected] or None, [], 2, {}
+                else:
+                    ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
                 m.update(ctes=ctes, last=last, cols=cols, notes=notes, tests=tests, rank=rank, extras=extras)
                 if w.table.startswith("files.export."):
                     m["rank"] = max(m["rank"], 1)
@@ -373,7 +386,7 @@ class Generator:
                     m["notes"].append(f"lookup '{extras['self_ref']}' reads this model's own table (insert only new rows): generated as an append-only "
                                       "incremental model; choose a unique_key and confirm the load semantics")
                 dest = task.dataflow.components[w.comp_ref]
-                if dest.col_map:
+                if dest.col_map and a is not None:
                     # the model exposes the old table's column names, in the destination's mapping order
                     to_table = {p: e for p, e, _dt in dest.col_map}
                     m["final_cols"] = [(p, e) for p, e, _dt in dest.col_map]
@@ -397,7 +410,10 @@ class Generator:
                 for c in t.dataflow.components.values():
                     if c.kind == "file_destination" and is_reject_path(t.dataflow, c):
                         for a, o in t.dataflow.upstream(c.ref):
-                            name = "assert_no_" + sqlx.snake(f"{t.name} {o}")
+                            base = "assert_no_" + sqlx.snake(f"{t.name} {o}")
+                            name, i = base, 2
+                            while name in {x[0] for x in self.tests}:  # two packages can share a task name
+                                name, i = f"{base}_{i}", i + 1
                             ctes, last, _c, _n, _t, _r, _e = self.build_flow(pkg, t, a, o, name)
                             self.tests.append((name, pkg.name, t.name, c.name, ctes, last))
         self._flag_shared_tables()
@@ -471,6 +487,7 @@ class Generator:
                 for side in (eq.left, eq.right):
                     if isinstance(side, exp.Column) and side.table == tgt_alias:
                         key.append(side.name)
+            key = list(dict.fromkeys(key))
             m["config"] = {"materialized": "incremental", "unique_key": key or None}
             notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
         else:
@@ -536,8 +553,8 @@ class Generator:
     def write(self, out):
         out = Path(out)
         (out / "models").mkdir(parents=True, exist_ok=True)
-        yaml_dump = lambda d: yaml.safe_dump(d, sort_keys=False, width=120)
-        (out / "dbt_project.yml").write_text(yaml_dump({
+        yaml_dump = lambda d: yaml.safe_dump(d, sort_keys=False, width=120, allow_unicode=True)
+        (out / "dbt_project.yml").write_text(encoding="utf-8", data=yaml_dump({
             "name": "modernized", "version": "0.1.0", "config-version": 2, "profile": "modernized",
             "model-paths": ["models"], "snapshot-paths": ["snapshots"], "test-paths": ["tests"],
             "flags": {"send_anonymous_usage_stats": False},
@@ -554,14 +571,14 @@ class Generator:
             d["tables"] = [{"name": t} for t in sorted(s["tables"])]
             srcs.append(d)
         (out / "models" / "staging").mkdir(parents=True, exist_ok=True)
-        (out / "models" / "staging" / "_sources.yml").write_text(yaml_dump({"version": 2, "sources": srcs}))
+        (out / "models" / "staging" / "_sources.yml").write_text(encoding="utf-8", data=yaml_dump({"version": 2, "sources": srcs}))
         by_folder = defaultdict(list)
         # one thin staging model per source table: the only place a source is read
         for (sname, table), name in sorted(self.staging.items(), key=lambda kv: kv[1]):
             folder = out / "models" / "staging" / sname
             folder.mkdir(parents=True, exist_ok=True)
             where = ".".join(x for x in (self.sources[sname]["database"], self.sources[sname]["schema"], table) if x)
-            (folder / f"{name}.sql").write_text(
+            (folder / f"{name}.sql").write_text(encoding="utf-8", data=
                 f"-- Generated by etl-modernizer: staging model of source table {where}.\n"
                 "-- Rename and type its columns here. Joins, filters and business rules belong in intermediate models.\n\n"
                 f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
@@ -579,7 +596,7 @@ class Generator:
                 final = "select\n" + ind(",\n".join(sel + m["gap_cols"]))
             else:
                 final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
-            (folder / f"{m['name']}.sql").write_text("{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n")
+            (folder / f"{m['name']}.sql").write_text(encoding="utf-8", data="{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n")
             cols = defaultdict(list)
             for col, t in m["tests"]:
                 if t not in cols[col]:
@@ -589,12 +606,12 @@ class Generator:
                 entry["columns"] = [{"name": c, "data_tests": ts} for c, ts in cols.items()]
             by_folder[m["folder"]].append(entry)
         for folder, entries in by_folder.items():
-            (out / "models" / folder / "_models.yml").write_text(yaml_dump({"version": 2, "models": entries}))
+            (out / "models" / folder / "_models.yml").write_text(encoding="utf-8", data=yaml_dump({"version": 2, "models": entries}))
         if self.snapshots:
             (out / "snapshots").mkdir(exist_ok=True)
         for model, scd in self.snapshots:
             check = scd["type2"] or "all"
-            (out / "snapshots" / f"{model}_snapshot.sql").write_text(
+            (out / "snapshots" / f"{model}_snapshot.sql").write_text(encoding="utf-8", data=
                 f"{{% snapshot {model}_snapshot %}}\n{{{{ config(target_schema='snapshots', unique_key={scd['key'][0]!r}, strategy='check', check_cols={check!r}) }}}}\n\n"
                 f"-- Type 2 history for {model}. SSIS tracked history on: {', '.join(scd['type2']) or 'n/a'}; overwrote: {', '.join(scd['type1']) or 'n/a'}.\n"
                 f"select * from {{{{ ref('{model}') }}}}\n\n{{% endsnapshot %}}\n")
@@ -602,7 +619,7 @@ class Generator:
             (out / "tests").mkdir(exist_ok=True)
         for name, pkg, task, comp, ctes, last in self.tests:
             body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in ctes)
-            (out / "tests" / f"{name}.sql").write_text(
+            (out / "tests" / f"{name}.sql").write_text(encoding="utf-8", data=
                 "{{ config(severity='warn') }}\n\n" + f"-- SSIS package {pkg}, task \"{task}\" wrote these rows to the file destination '{comp}'.\n"
                 "-- In dbt they surface as a warning instead of a file nobody reads.\n\n" + body + f"\n\nselect *\nfrom {last}\n")
         lines = ["# Migration notes", "", f"Target dialect: `{self.dialect}`. Every model is a draft: read the status and TODOs before trusting it.", ""]
@@ -616,5 +633,5 @@ class Generator:
         outside = [i for i in self.result["items"] if i["mode"] in ("manual", "ingest", "orchestration") and not i["kind"].startswith(("script_component", "oledb"))]
         lines += ["## Work that does not become a dbt model", ""]
         lines += [f"- `{i['package']}` / `{i['task']}`: {i['note']}" for i in outside]
-        (out / "MIGRATION_NOTES.md").write_text("\n".join(lines) + "\n")
+        (out / "MIGRATION_NOTES.md").write_text(encoding="utf-8", data="\n".join(lines) + "\n")
         return out
