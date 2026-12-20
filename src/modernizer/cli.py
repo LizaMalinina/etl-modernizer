@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from . import crypto, reconcile
+from . import crypto, procs, reconcile
 from .assess import assess, mermaid
 from .dbtgen import Generator
 from .dtsx import parse_folder
@@ -22,7 +22,12 @@ def cmd_assess(a):
     if not packages:
         raise SystemExit(f"no .dtsx files under {a.folder}")
     effort = yaml.safe_load(Path(a.effort).read_text()) if a.effort else None
-    result = assess(packages, effort)
+    procedures = procs.load(a.procedures) if a.procedures else None
+    result = assess(packages, effort, procedures)
+    if procedures is not None:
+        sized = sum(1 for i in result["items"] if i["kind"] in ("proc_dml", "proc_query", "proc_repeat"))
+        left = sum(1 for i in result["items"] if i["kind"] in ("sql_exec_proc", "source_proc"))
+        print(f"stored procedures: {len(procedures)} read from {a.procedures}; {sized} calls sized from source, {left} calls without source")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     proj = out / "dbt_project"
@@ -82,6 +87,7 @@ def main(argv=None):
     s.add_argument("--data-lifetime", help="YAML: how long each connection's data must stay confidential")
     s.add_argument("--endpoints", help="YAML list of TLS endpoints to scan live")
     s.add_argument("--keys", help="folder with certificate (.pem/.crt) and SSH public key (.pub) files")
+    s.add_argument("--procedures", help="folder with stored procedure source (.sql): calls are sized from the procedure bodies")
     s.add_argument("--title", default="SSIS migration assessment")
     s.set_defaults(func=cmd_assess)
     c = sub.add_parser("crypto", help="crypto dependency inventory only")

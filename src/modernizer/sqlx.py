@@ -82,6 +82,62 @@ def source_tables(sql):
     return sorted({_tname(t) for t in tree.find_all(exp.Table) if t.name and t.name not in ctes})
 
 
+_TEXT_FUNCS = (exp.Upper, exp.Lower, exp.Trim, exp.Substring, exp.Left, exp.Right, exp.Concat, exp.DPipe)
+
+
+def _is_text(e):
+    """True when a T-SQL expression is evidently a string."""
+    if isinstance(e, exp.Literal):
+        return e.is_string
+    if isinstance(e, exp.National):  # N'...'
+        return True
+    if isinstance(e, exp.Paren):
+        return _is_text(e.this)
+    if isinstance(e, (exp.Cast, exp.TryCast)):
+        return e.to.is_type(*exp.DataType.TEXT_TYPES)
+    if isinstance(e, exp.Add):
+        return _is_text(e.left) or _is_text(e.right)
+    if isinstance(e, exp.Coalesce):
+        return any(_is_text(x) for x in [e.this, *e.expressions])
+    return isinstance(e, _TEXT_FUNCS)
+
+
+def _is_number(e):
+    if isinstance(e, exp.Paren):
+        return _is_number(e.this)
+    return (isinstance(e, exp.Literal) and not e.is_string) or isinstance(e, (exp.Mul, exp.Div, exp.Sub, exp.Neg, exp.Count, exp.Sum, exp.Avg))
+
+
+def fix_string_plus(tree):
+    """T-SQL uses + for string concatenation; other dialects need ||.
+
+    A chain of + that contains an evident string becomes ||. Returns the number of
+    + operators left between operands whose type cannot be told from the SQL.
+    """
+    def convert(node):
+        if isinstance(node, exp.Paren):
+            convert(node.this)
+        elif isinstance(node, exp.Add):
+            left, right = node.left, node.right
+            node.replace(exp.DPipe(this=left, expression=right))
+            convert(left)
+            convert(right)
+
+    unknown = 0
+    for add in list(tree.find_all(exp.Add)):
+        if add.parent is None and add is not tree:
+            continue  # already replaced as part of a chain
+        outer = add.parent
+        while isinstance(outer, exp.Paren):
+            outer = outer.parent
+        cast_to_text = isinstance(outer, (exp.Cast, exp.TryCast)) and outer.to.is_type(*exp.DataType.TEXT_TYPES)
+        if _is_text(add) or cast_to_text:
+            convert(add)
+        elif not (_is_number(add.left) or _is_number(add.right)):
+            unknown += 1
+    return unknown
+
+
 def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
     """Transpile a T-SQL SELECT to `dialect`, replacing each table with resolver('schema.table') jinja.
 
@@ -104,6 +160,9 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
         alias = t.args.get("alias")
         if alias is not None:
             new.set("alias", alias.copy())
+        else:
+            # keep the table's own name as alias, so that columns written as Table.Column still resolve
+            new.set("alias", exp.TableAlias(this=exp.to_identifier(t.name)))
         t.replace(new)
     for ph in list(tree.find_all(exp.Placeholder)):
         var = f"{param_prefix}__param_{len(params) + 1}"
@@ -113,6 +172,10 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
         ph.replace(exp.column(key))
     if params:
         notes.append(f"SSIS parameter(s) became dbt var(s) {', '.join(params)}: set them or replace with an incremental filter")
+    if dialect not in ("tsql", "fabric"):
+        unknown = fix_string_plus(tree)
+        if unknown:
+            notes.append(f"{unknown} '+' between columns of unknown type kept as addition: use || if they are text")
     try:
         sql = tree.sql(dialect=dialect, pretty=True)
     except Exception as e:
@@ -160,7 +223,7 @@ def translate_expr_ex(expr, dialect):
     except Exception:
         reasons = reasons + [f"could not be rewritten for {dialect}"]
     for token, name in variables.items():
-        sql = re.sub(token, lambda _m, n=name: "{{ var('%s') }}" % n, sql, flags=re.I)
+        sql = re.sub(token, lambda _m, n=name: "{{ var('%s', 'null') }}" % n, sql, flags=re.I)
     return sql, not reasons, reasons
 
 
@@ -168,7 +231,7 @@ def ssis_expr(expr):
     """SSIS expression -> generic SQL. Returns (sql, confident)."""
     sql, reasons, variables = _ExprParser(expr).translate()
     for token, name in variables.items():
-        sql = sql.replace(token, "{{ var('%s') }}" % name)
+        sql = sql.replace(token, "{{ var('%s', 'null') }}" % name)
     return sql, not reasons
 
 

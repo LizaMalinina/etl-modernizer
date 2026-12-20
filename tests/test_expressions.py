@@ -58,7 +58,7 @@ def test_flagged_with_a_reason(expr, reason):
 
 def test_variables_become_dbt_vars_but_stay_flagged():
     sql, ok, reasons = sqlx.translate_expr_ex("@[User::LoadId] + 1", "fabric")
-    assert "{{ var('user_load_id') }}" in sql and not ok and len(reasons) == 1
+    assert "{{ var('user_load_id', 'null') }}" in sql and not ok and len(reasons) == 1
 
 
 @pytest.mark.parametrize("dialect", ["fabric", "snowflake", "duckdb", "databricks", "bigquery", "postgres"])

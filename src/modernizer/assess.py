@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from . import sqlx
+from . import procs, sqlx
 from .dtsx import Package
 
 # kind -> (complexity points, conversion mode, note)
@@ -17,7 +17,8 @@ WEIGHTS = {
     "source_query": (2, "auto", ""),
     "file_source": (2, "ingest", "file must be landed in a table by an ingestion step"),
     "destination": (1, "auto", ""),
-    "file_destination": (1, "review", "file export: replace with a test or an export job"),
+    "file_destination": (1, "review", "reject file: becomes a warn-level test"),
+    "file_export": (2, "review", "rows exported to a file or blob: the model is generated; schedule the export itself outside dbt"),
     "lookup": (2, "auto", "becomes a left join plus a relationships test"),
     "derived": (1.5, "review", "expressions translated; check each one"),
     "split": (2, "review", "becomes a where clause; rejected rows should become a test"),
@@ -63,6 +64,9 @@ WEIGHTS = {
     "file_system": (1, "orchestration", "file housekeeping: move to the scheduler"),
     "other": (3, "manual", "task type not recognised"),
     # ---- found in real packages
+    "proc_dml": (6, "manual", "stored procedure with data changes or procedural logic: rewrite it as models"),
+    "proc_query": (2, "review", "stored procedure that only returns rows: its SELECT can replace the call"),
+    "proc_repeat": (0.5, "review", "another call of a procedure that is already counted"),
     "sql_empty": (3, "manual", "SQL statement is empty or supplied at run time (variable, file or expression)"),
     "expression_task": (0.5, "orchestration", "sets a variable: replace with scheduler parameters or dbt vars"),
     "execute_process": (3, "manual", "runs an external program: move the call to the scheduler and assess what the program does"),
@@ -126,6 +130,23 @@ def dest_table(pkg, comp):
     return f"{cat}.{sqlx.norm_table(raw)}" if raw else None
 
 
+REJECT_WORDS = re.compile(r"reject|error|invalid|bad|fail|no.?match|unmatched|quarantine|exception", re.I)
+
+
+def is_reject_path(df, comp):
+    """Is this file destination a reject file rather than an export?
+
+    Yes when its own name, its connection or the output that feeds it says so,
+    or when it is fed by a lookup's no-match output. Everything else is an export.
+    """
+    if REJECT_WORDS.search(f"{comp.name} {comp.connection or ''}"):
+        return True
+    for a, o in df.upstream(comp.ref):
+        if REJECT_WORDS.search(o or "") or (df.components[a].kind == "lookup" and "no match" in (o or "").lower()):
+            return True
+    return False
+
+
 def upstream_components(df, ref, seen=None):
     seen = seen if seen is not None else []
     for a, _o in df.upstream(ref):
@@ -181,10 +202,27 @@ def model_name(table, taken):
     return n, folder
 
 
-def assess(packages: list[Package], effort=None):
+def _size_procedure_calls(items, calls, procedures):
+    """Replace the flat score of a procedure call by one taken from the procedure's source, when it is known."""
+    seen = set()
+    for it, sql in calls:
+        proc = procedures.get(procs.called_procedure(sql) or "")
+        if proc is None:
+            continue
+        if proc.name in seen:
+            key, pts, extra = "proc_repeat", WEIGHTS["proc_repeat"][0], f"{proc.name}, counted at its first call"
+        else:
+            seen.add(proc.name)
+            key = "proc_dml" if proc.changes_data else "proc_query"
+            pts, extra = proc.points, f"{proc.name} sized from {proc.path}: {proc.summary}"
+        it.update(kind=key, mode=WEIGHTS[key][1], points=pts, note=f"{WEIGHTS[key][2]}; {extra}")
+
+
+def assess(packages: list[Package], effort=None, procedures=None):
     effort = {**DEFAULT_EFFORT, **(effort or {})}
     effort["hours_per_point"] = {**DEFAULT_EFFORT["hours_per_point"], **effort.get("hours_per_point", {})}
     items, writers, edges, reads = [], [], [], defaultdict(set)
+    proc_calls = []  # (item, SQL of the call)
     taken = set()
     for pkg in packages:
         for t in pkg.tasks:
@@ -196,6 +234,8 @@ def assess(packages: list[Package], effort=None):
                                        "set by expression at run time: " + ", ".join(sorted(t.prop_expressions))))
                 for c in df.components.values():
                     key = component_key(c)
+                    if c.kind == "file_destination" and not is_reject_path(df, c):
+                        key = "file_export"
                     extra = [f"runs in the {t.event} event handler"] if t.event else []
                     if c.kind == "script_component":
                         n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
@@ -211,6 +251,8 @@ def assess(packages: list[Package], effort=None):
                     it = _item(pkg.name, t.name, c.name, key, "; ".join(extra))
                     if replaced:
                         it["points"] += 0.5 * len(replaced)
+                    if key == "source_proc":
+                        proc_calls.append((it, c.props.get("SqlCommand", "")))
                     if c.kind == "derived":
                         n = sum(1 for o in c.outputs for _c in o.columns)
                         it["points"] += 0.5 * max(0, n - 1)
@@ -231,6 +273,10 @@ def assess(packages: list[Package], effort=None):
                     elif c.kind == "file_destination":
                         dst = f"files.export.{sqlx.snake(c.connection or c.name)}"
                         edges += [{"src": s, "dst": dst, "package": pkg.name, "via": t.name} for s in srcs]
+                        if not is_reject_path(df, c):  # a real export: the rows it wrote become a model
+                            w = Writer(pkg.name, t.name, "dataflow", dst, comp_ref=c.ref, sources=srcs, task_obj=t)
+                            w.model, w.folder = model_name(dst, taken)
+                            writers.append(w)
             elif t.kind == "sql":
                 cat = catalog_of(pkg.connections.get(t.connection))
                 notes = "; ".join(_task_extra(t))
@@ -242,6 +288,8 @@ def assess(packages: list[Package], effort=None):
                 for kind, tgt, srcs, ast, raw in statements:
                     first = " ".join(raw.split())[:70]
                     items.append(_item(pkg.name, t.name, first, f"sql_{kind}", notes))
+                    if kind == "exec_proc":
+                        proc_calls.append((items[-1], raw))
                     full = [f"{cat}.{s}" for s in srcs]
                     for s in full:
                         reads[pkg.name].add(s)
@@ -266,6 +314,9 @@ def assess(packages: list[Package], effort=None):
                 items.append(_item(pkg.name, t.name, t.name, t.kind if t.kind in WEIGHTS else "other", "; ".join(extra)))
         for _a, _b, expr in pkg.constraint_expressions:
             items.append(_item(pkg.name, "(control flow)", " ".join(expr.split())[:70], "constraint_expression"))
+
+    if procedures:
+        _size_procedure_calls(items, proc_calls, procedures)
 
     # ---- package dependencies and migration waves
     written = {w.table: w.package for w in writers}
