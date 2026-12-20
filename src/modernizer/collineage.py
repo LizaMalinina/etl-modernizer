@@ -1,0 +1,617 @@
+"""Column-level lineage from the lineage ids in SSIS packages.
+
+SSIS identifies every pipeline column by the id of the output column that
+produced it, and every input column carries that id. A destination column can
+therefore be followed back, step by step, to the columns it is made from:
+
+  destination input column -> producing output column -> that component's own
+  inputs (derived column expressions, conversions, lookups, unions, merge
+  joins, sorts, aggregates) -> ... -> source component columns -> table columns
+
+Three levels of knowledge are kept apart and never mixed:
+
+  sources    columns the value is certainly made from, as the package states
+  possible   columns it may be made from: the package narrows the answer to a
+             set but does not say which. These need manual verification.
+  notes      where nothing can be said, and why
+
+Examples of "possible": a query column that is not qualified with a table
+(it comes from one of the tables in the query), and a column computed by a
+script or custom component (it is made from some of the columns that component
+reads). A value made from no column is reported with its text: a literal as a
+constant, anything else (a variable, a function, a row count) as generated.
+Nothing is guessed, and the same packages always give the same result: every
+list is sorted and no step depends on run time.
+"""
+from __future__ import annotations
+
+import csv
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.lineage import lineage
+
+from . import sqlx
+from .assess import catalog_of, comp_tables, dest_table, upstream_components
+
+REF = re.compile(r"#\{([^}]+)\}")
+# output column property that names the input column or lineage id it is made from
+LINK_PROPS = ("SourceInputColumnLineageID", "InputColumnID", "SortColumnId", "AggregationColumnId", "CustomLineageID")
+OPAQUE = {"script_component": "script component", "custom_component": "custom component", "oledb_command": "OLE DB command",
+          "data_mining_query": "data mining query", "term_extraction": "term extraction", "term_lookup": "term lookup",
+          "fuzzy_lookup": "fuzzy lookup", "unknown": "unrecognised component"}
+VERIFY = "verify manually"
+ROUTINES = ("procedure ", "function ")  # a source that is the result of a routine the package does not open
+# an SSIS literal, optionally cast: 1, -2.5, "text", TRUE, NULL(DT_WSTR,50), (DT_STR,10,1252)"text"
+SSIS_LITERAL = re.compile(r'^\s*(?:\(\s*DT_\w+(?:\s*,\s*\d+)*\s*\)\s*)*(?:-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|TRUE|FALSE|NULL\(\s*DT_\w+(?:\s*,\s*\d+)*\s*\))\s*$', re.I)
+
+
+@dataclass
+class Trace:
+    """What is known about one pipeline column."""
+    sources: set = field(default_factory=set)
+    possible: set = field(default_factory=set)
+    via: list = field(default_factory=list)
+    hints: list = field(default_factory=list)  # why something is only possible
+    notes: list = field(default_factory=list)  # why something is unknown
+    values: list = field(default_factory=list)  # (text, is a literal): expressions that read no column
+
+    def add(self, other):
+        self.sources |= other.sources
+        self.possible |= other.possible
+        for name in ("via", "hints", "notes", "values"):
+            mine = getattr(self, name)
+            mine += [x for x in getattr(other, name) if x not in mine]
+        return self
+
+    def demoted(self, hint):
+        """The same columns, but only as candidates: something in between may not use all of them."""
+        return Trace(possible=self.sources | self.possible, via=list(self.via), hints=[hint] + [h for h in self.hints if h != hint],
+                     notes=list(self.notes))
+
+
+def _unescape(text):
+    """SSIS writes '[' as _x005B_ in some properties."""
+    return re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text or "")
+
+
+def _one_line(text):
+    return " ".join(str(text).split())
+
+
+def named_columns(expression):
+    """Column names an SSIS expression refers to by name, in order of appearance.
+
+    String literals, variables, type casts and function names are not columns.
+    """
+    text = re.sub(r'"(?:[^"\\]|\\.)*"', '""', expression)
+    text = REF.sub(" ", text)
+    text = re.sub(r"@\[[^\]]*\]|@\w+", " ", text)
+    text = re.sub(r"\(\s*DT_\w+(?:\s*,\s*\d+)*\s*\)", " ", text)
+    text = re.sub(r"\[[^\]]+\]\.(?=\[)", "", text)  # [Component].[Column]: the column is the last part
+    names = []
+    for m in re.finditer(r"\[([^\]]+)\]|(?<![\w.])([A-Za-z_]\w*)\b(?!\s*\()", text):
+        name = m.group(1) or m.group(2)
+        if m.group(2) and name.upper() in ("TRUE", "FALSE", "NULL"):
+            continue
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _sql_value(expression):
+    """(text, is a literal) of a SQL expression that reads no column."""
+    inner = expression
+    while isinstance(inner, (exp.Paren, exp.Cast, exp.Neg)):
+        inner = inner.this
+    return _one_line(expression.sql("tsql")), isinstance(inner, (exp.Literal, exp.Null, exp.Boolean))
+
+
+def _direct_tables(select):
+    """The tables a SELECT reads, if it reads nothing but named tables; otherwise None."""
+    if not isinstance(select, exp.Select) or select.args.get("with_") is not None:
+        return None
+    sources = [select.args["from_"].this] if select.args.get("from_") is not None else []
+    sources += [j.this for j in select.args.get("joins") or []]
+    if not sources or not all(isinstance(t, exp.Table) and t.name for t in sources):
+        return None
+    return sources
+
+
+def _table_name(catalog, table):
+    """catalog.schema.table; a three-part name in the query wins over the connection's catalog."""
+    return f"{table.catalog or catalog}.{table.db or 'dbo'}.{table.name}"
+
+
+def _reference_table(catalog, raw):
+    """A table named in a component property: [db].[schema].[table], [schema].[table] or [table]."""
+    parts = [x.strip('[]"` ') for x in re.split(r"\.(?![^\[]*\])", raw.strip()) if x.strip('[]"` ')]
+    return ".".join(parts[-3:]) if len(parts) >= 3 else f"{catalog}.{sqlx.norm_table(raw)}"
+
+
+def tree_column_trace(tree, column, catalog, what):
+    """What a result column of a parsed query is made from.
+
+    Certain when the query itself ties the column to a table. A column that is
+    not qualified, in a query that reads several tables, comes from one of them:
+    those are candidates, never sources. An expression that reads no column is
+    reported with its text.
+    """
+    spelling = {}  # the tracer lower-cases names; give them back the spelling used in the query
+    for t in tree.find_all(exp.Table):
+        spelling.update({part.lower(): part for part in (t.name, t.db, t.catalog) if part})
+    spelling.update({c.name.lower(): c.name for c in tree.find_all(exp.Column)})
+    cte_names = {c.alias.lower() for c in tree.find_all(exp.CTE)}
+    direct = _direct_tables(tree)
+    out = Trace()
+
+    def as_written(name):
+        return spelling.get(name.lower(), name)
+
+    def table_of(table):
+        """The table as the query writes it, or None for a temporary table."""
+        if sqlx._is_temp(table):
+            out.notes.append(f"{what}: reads temporary table {table.name}, which is filled elsewhere")
+            return None
+        return f"{as_written(table.catalog) if table.catalog else catalog}.{as_written(table.db) if table.db else 'dbo'}.{as_written(table.name)}"
+
+    def unqualified(name):
+        """A column the query does not tie to one table."""
+        tables = sorted({t for t in map(table_of, direct or []) if t})
+        if direct is None:
+            out.notes.append(f"{what}: column {name} is not qualified with a table and the query reads derived tables")
+        elif len(tables) == 1 and len(direct) == 1:
+            out.sources.add(f"{tables[0]}.{name}")
+        elif tables:
+            out.possible.update(f"{t}.{name}" for t in tables)
+            out.hints.append(f"{what}: the query does not say which of its {len(direct)} tables column {name} comes from; {VERIFY}")
+
+    try:
+        root = lineage(column, tree.copy(), schema=None, dialect="tsql")
+    except Exception:
+        root = None
+    if root is None:
+        # the column is not in the select list: it can only come through a star
+        stars = [e for e in tree.expressions if e.is_star] if isinstance(tree, exp.Select) else []
+        owners = {e.table.lower() for e in stars if isinstance(e, exp.Column) and e.table}
+        if not stars or direct is None:
+            return Trace(notes=[f"{what}: column {column} could not be found in the query"])
+        if owners and len(owners) == len(stars):  # only qualified stars: t.*
+            direct = [t for t in direct if t.alias_or_name.lower() in owners]
+        unqualified(column)
+        return out
+    leaves = [step for step in root.walk() if not step.downstream]
+    if direct is None and any(isinstance(step.source, exp.Placeholder) for step in leaves):
+        # an unqualified column in a query with derived tables: the parser cannot place it, so nothing here is certain
+        return Trace(notes=[f"{what}: column {column} is not qualified with a table and the query reads derived tables"])
+    for step in leaves:
+        name = as_written(step.name.split(".")[-1].strip('"[]`'))
+        if isinstance(step.source, exp.Table):
+            table = step.source
+            if not table.name:  # a table-valued function: its result is not opened
+                function = table.this.name or _one_line(table.this.sql("tsql")).split("(")[0]
+                out.sources.add(f"function {as_written(table.db) + '.' if table.db else ''}{function}.{name}")
+            elif table.name.lower() in cte_names or name == "*":
+                out.notes.append(f"{what}: column {column} could not be followed through {table.name}")
+            elif table_of(table):
+                out.sources.add(f"{table_of(table)}.{name}")
+        elif isinstance(step.source, exp.Placeholder):
+            unqualified(name)
+        else:
+            expression = step.expression.unalias() if isinstance(step.expression, exp.Alias) else step.expression
+            if expression.find(exp.Column) is None:
+                out.values.append(_sql_value(expression))
+            else:
+                out.notes.append(f"{what}: {_one_line(expression.sql('tsql'))[:80]} could not be tied to a table")
+    return out
+
+
+def query_column_trace(sql, column, catalog, what="query"):
+    try:
+        tree = sqlglot.parse_one(sql, read="tsql")
+    except Exception:
+        return Trace(notes=[f"{what}: could not be parsed"])
+    return tree_column_trace(tree, column, catalog, what)
+
+
+class FlowTracer:
+    """Traces the columns of one data flow."""
+
+    def __init__(self, pkg, task):
+        self.pkg, self.task, self.df = pkg, task, task.dataflow
+        self.producer = {}  # lineage id -> (component, output name, column name, external name)
+        self.input_lineage = {}  # input column refId -> lineage id
+        self.replacements = {}  # lineage id -> [(derived column component, column name, props)]: replaced in place
+        self._before = {}  # component ref -> refs of everything upstream of it
+        for c in self.df.components.values():
+            for lid, (output, name, external) in c.out_ids.items():
+                self.producer[lid] = (c, output, name, external)
+            for ref, name, lid, props in c.in_lineage:
+                self.input_lineage[ref] = lid
+                if ((c.kind == "derived" and (props.get("Expression") or props.get("FriendlyExpression")))
+                        or (c.kind in ("lookup", "fuzzy_lookup") and props.get("CopyFromReferenceColumn"))
+                        or (c.kind in OPAQUE and props.get("usageType") == "readWrite")):
+                    self.replacements.setdefault(lid, []).append((c, name, props))
+
+    def upstream(self, ref):
+        if ref not in self._before:
+            self._before[ref] = set(upstream_components(self.df, ref)) - {ref}
+        return self._before[ref]
+
+    def trace(self, lid, reader, seen=frozenset()):
+        """What the column with this id holds where the component `reader` reads it."""
+        if (lid, reader) in seen:
+            return Trace(notes=[f"column refers back to itself: {lid[-60:]}"])
+        seen = seen | {(lid, reader)}
+        replaced = self._replaced(lid, reader, seen)
+        if replaced is not None:
+            return replaced
+        hit = self.producer.get(lid)
+        if hit is None:
+            return Trace(notes=[f"column id not found in the data flow: {lid[-60:]}"])
+        comp, output, name, external = hit
+        column = next((p for o in comp.outputs if o.name == output for n, _dt, p in o.columns if n == name), {})
+        cat = catalog_of(self.pkg.connections.get(comp.connection))
+
+        if comp.kind in ("source", "file_source"):
+            return self._from_source(comp, external or name, cat)
+        if comp.kind in ("lookup", "fuzzy_lookup") and column.get("CopyFromReferenceColumn"):
+            return self._from_lookup(comp, column["CopyFromReferenceColumn"], cat)
+        if comp.kind in OPAQUE and not any(column.get(p) for p in LINK_PROPS):
+            # The component computes this column in code the package does not expose. It can only use
+            # the columns it reads, so those are the candidates.
+            inputs = [l for _r, _n, l, _p in comp.in_lineage]
+            if not inputs:
+                return Trace(via=[comp.name], notes=[f"computed by {OPAQUE[comp.kind]} '{comp.name}', which reads no input columns"])
+            out = self._combine(inputs, comp, seen).demoted(
+                f"computed by {OPAQUE[comp.kind]} '{comp.name}' from some of the columns it reads; {VERIFY}")
+            if comp.kind == "term_lookup" and comp.props.get("RefTermTable") and comp.props.get("RefTermColumn"):
+                out.possible.add(f"{_reference_table(cat, _unescape(comp.props['RefTermTable']))}.{comp.props['RefTermColumn']}")
+            return out
+        if comp.kind == "derived":
+            return self._from_expression(comp, column, f"derived column '{name}' in '{comp.name}'", seen)
+        if comp.kind == "union":
+            refs = [l for _r, _n, l, p in comp.in_lineage if p.get("OutputColumnLineageID", "").strip("#{}") == lid]
+            if not refs:
+                return Trace(notes=[f"union '{comp.name}' maps no input to this column"])
+            return self._combine(refs, comp, seen, via=False)
+        links = [column[p].strip("#{}") for p in LINK_PROPS if column.get(p) and column[p].strip("#{}") != "0"]  # 0: no column
+        if links:  # conversion, merge join, sort, aggregate: the property names the input column
+            refs = [self.input_lineage.get(x, x) for x in links]
+            return self._combine(refs, comp, seen, via=comp.kind in ("convert", "aggregate"))
+        if comp.kind == "aggregate":  # an aggregate without an input column can only count rows
+            return Trace(via=[comp.name], values=[(f"count of rows in '{comp.name}'", False)])
+        return Trace(via=[comp.name], notes=[f"this tool does not read how '{comp.name}' ({comp.kind.replace('_', ' ')}) makes this column"])
+
+    def _combine(self, refs, reader, seen, via=True):
+        """Everything the given columns hold where the component `reader` reads them."""
+        out = Trace(via=[reader.name] if via else [])
+        for ref in refs:
+            out.add(self.trace(ref, reader.ref, seen))
+        return out
+
+    def _from_expression(self, comp, props, label, seen):
+        """A derived column expression: the columns it reads, or its text when it reads none."""
+        raw, friendly = props.get("Expression") or "", props.get("FriendlyExpression") or ""
+        text = friendly or raw
+        if not text:
+            return Trace(via=[comp.name], notes=[f"{label} has no expression"])
+        refs = REF.findall(raw)
+        if refs:
+            return self._combine(refs, comp, seen)
+        # No column ids. SSIS writes an id for every column an expression reads, so a name in the text
+        # is a column only if someone edited the package by hand: a candidate at most.
+        names = named_columns(text)
+        if not names:
+            return Trace(via=[comp.name], values=[(_one_line(text), bool(SSIS_LITERAL.match(text)))])
+        by_name = {n: l for _r, n, l, _p in comp.in_lineage}
+        out = self._combine([by_name[n] for n in names if n in by_name], comp, seen).demoted(
+            f"{label} names {', '.join(names)} without column ids; {VERIFY}")
+        missing = [n for n in names if n not in by_name]
+        if missing:
+            out.notes.append(f"{label} names {', '.join(missing)}, which the component does not list as input")
+        return out
+
+    def _replaced(self, lid, reader, seen):
+        """A derived column can replace a column in place: the id stays, the value changes.
+
+        Returns what the last replacement upstream of `reader` computes, or None if there is none.
+        """
+        writers = [w for w in self.replacements.get(lid, []) if w[0].ref in self.upstream(reader)]
+        if not writers:
+            return None
+        last = [w for w in writers if all(o[0] is w[0] or o[0].ref in self.upstream(w[0].ref) for o in writers)]
+        if len(last) == 1:
+            return self._replacement(*last[0], seen)
+        out = Trace()
+        for writer in sorted(writers, key=lambda w: w[0].ref):
+            out.add(self._replacement(*writer, seen))
+        return out.demoted(f"replaced in {len(writers)} places whose order the data flow does not fix; {VERIFY}")
+
+    def _replacement(self, comp, name, props, seen):
+        """The value a component writes over one of its input columns."""
+        if comp.kind == "derived":
+            return self._from_expression(comp, props, f"the replacement of '{name}' in '{comp.name}'", seen)
+        if props.get("CopyFromReferenceColumn"):
+            return self._from_lookup(comp, props["CopyFromReferenceColumn"], catalog_of(self.pkg.connections.get(comp.connection)))
+        # a script or custom component that may write the column: it can only use the columns it reads
+        return self._combine([l for _r, _n, l, _p in comp.in_lineage], comp, seen).demoted(
+            f"'{name}' can be changed by {OPAQUE[comp.kind]} '{comp.name}', which reads these columns; {VERIFY}")
+
+    def _from_source(self, comp, external, cat):
+        found = self._from_source_as_designed(comp, external, cat)
+        if comp.dynamic and (found.sources or found.possible):  # only the design-time value is in the package
+            return found.demoted(f"source '{comp.name}': {comp.dynamic}; {VERIFY}")
+        return found
+
+    def _from_source_as_designed(self, comp, external, cat):
+        tables = comp_tables(self.pkg, comp)
+        if comp.kind == "file_source" or not comp.props.get("SqlCommand"):
+            if tables:
+                return Trace(sources={f"{tables[0]}.{external}"})
+            return Trace(notes=[f"source '{comp.name}' names no table" + (f": {comp.dynamic}" if comp.dynamic else "")])
+        command = comp.props["SqlCommand"]
+        if sqlx.source_kind(command) == "proc":
+            from .procs import called_procedure
+            return Trace(sources={f"procedure {called_procedure(command) or '?'}.{external}"})
+        return query_column_trace(command, external, cat, f"source '{comp.name}'")
+
+    def _from_lookup(self, comp, ref_column, cat):
+        if comp.kind == "fuzzy_lookup":
+            table = _unescape(comp.props.get("ReferenceTableName"))
+            if table:
+                return Trace(sources={f"{_reference_table(cat, table)}.{ref_column}"}, via=[comp.name])
+            return Trace(via=[comp.name], notes=[f"fuzzy lookup '{comp.name}' names no reference table"])
+        if str(comp.props.get("ConnectionType", "0")) == "1":
+            return self._from_cache(comp, ref_column)
+        command = comp.props.get("SqlCommand")
+        if command:
+            return Trace(via=[comp.name]).add(query_column_trace(command, ref_column, cat, f"lookup '{comp.name}'"))
+        tables = comp_tables(self.pkg, comp)
+        if tables:
+            return Trace(sources={f"{tables[0]}.{ref_column}"}, via=[comp.name])
+        return Trace(via=[comp.name], notes=[f"lookup '{comp.name}' names no reference table"])
+
+    def _from_cache(self, comp, ref_column):
+        """A lookup on a cache connection reads what a Cache Transform on the same connection wrote."""
+        fills = []
+        for task in self.pkg.tasks:
+            for c in (task.dataflow.components.values() if task.dataflow else []):
+                if c.kind == "cache_transform" and c.connection == comp.connection:
+                    for _r, name, lid, props in c.in_lineage:
+                        if (props.get("CacheColumnName") or name) == ref_column:
+                            fills.append((task, c, lid))
+        if not fills:
+            return Trace(via=[comp.name], notes=[f"lookup '{comp.name}' reads cache connection '{comp.connection}', which nothing in this package fills"])
+        out = Trace(via=[comp.name])
+        for task, cache, lid in fills:
+            tracer = self if task is self.task else FlowTracer(self.pkg, task)
+            out.add(Trace(via=[cache.name]).add(tracer.trace(lid, cache.ref)))
+        if len(fills) > 1:  # several transforms fill the cache: which one ran last is not in the package
+            return out.demoted(f"cache connection '{comp.connection}' is filled in {len(fills)} places; {VERIFY}")
+        return out
+
+    def destination_columns(self, dest):
+        """One row per mapped column of a destination component."""
+        target = dest_table(self.pkg, dest) if dest.kind == "destination" else f"files.export.{sqlx.snake(dest.connection or dest.name)}"
+        where = dict(package=self.pkg.name, task=self.task.name, component=dest.name, target=target,
+                     remark=f"target {dest.dynamic}" if dest.dynamic else "")
+        if not dest.in_lineage:  # the package records no column mapping for this destination: say so, do not skip it
+            return [_row(column="*", found=Trace(notes=[f"destination '{dest.name}' records no column mapping"]), **where)]
+        # An input column that is mapped to no table column is not written. Without any mapping
+        # in the package, the pipeline column name is all there is.
+        any_mapped = any(props.get("externalColumn") for _r, _n, _l, props in dest.in_lineage)
+        return [_row(column=props.get("externalColumn") or name, found=self.trace(lid, dest.ref), **where)
+                for _ref, name, lid, props in dest.in_lineage if props.get("externalColumn") or not any_mapped]
+
+
+def _row(package, task, target, column, found, plain=True, component="", remark=""):
+    """A result row. The kind states how much is known; it never claims more than the trace holds."""
+    real = sorted(s for s in found.sources if not s.startswith(ROUTINES))
+    possible = sorted(found.possible - found.sources)
+    notes = (found.hints if possible else []) + found.notes
+    if possible:
+        kind = "uncertain"  # at least part of the answer is a set of candidates
+    elif notes:
+        kind = "partial" if found.sources else "unresolved"
+    elif not found.sources and not found.values:
+        kind, notes = "unresolved", ["the package records nothing about where this value comes from"]
+    elif not found.sources:  # made from no column: a literal, or something computed (a variable, a function, a row count)
+        kind = "constant" if all(literal for _text, literal in found.values) else "generated"
+    elif not real:
+        kind = "procedure"  # ends at the result of a stored procedure or function, which the package does not open
+    elif found.via or len(found.sources) > 1 or not plain:
+        kind = "derived"
+    else:
+        kind = "copied" if real[0].rsplit(".", 1)[-1].lower() == column.lower() else "renamed"
+    return {"package": package, "task": task, "component": component, "target_table": target or "", "target_column": column, "kind": kind,
+            "sources": sorted(found.sources), "possible_sources": possible,
+            "value": "; ".join(text for text, _literal in found.values), "via": list(found.via),
+            "note": "; ".join(notes + ([remark] if remark else []))}
+
+
+def _with_ctes(query, statement):
+    """The query with the WITH clause of the statement it belongs to, so that its CTEs can be followed."""
+    query = query.copy()
+    if statement.args.get("with_") is not None and query.args.get("with_") is None:
+        query.set("with_", statement.args["with_"].copy())
+    return query
+
+
+def _untraced(pkg, task, table, note):
+    """One row for a whole statement or component: it is counted, and the note says why it is not traced."""
+    return [_row(pkg.name, task.name, table, "*", Trace(notes=[note]))]
+
+
+def _insert_select_rows(pkg, task, cat, table, ast):
+    select = _with_ctes(ast.expression, ast)
+    names = [c.name for c in ast.this.expressions] if isinstance(ast.this, exp.Schema) else (sqlx.select_columns(select) or [])
+    first = select if isinstance(select, exp.Select) else select.find(exp.Select)
+    if first is None or not names or len(first.expressions) != len(names) or any(e.is_star for e in first.expressions):
+        return _untraced(pkg, task, table, "select list does not line up with the insert column list")
+    plain = [isinstance(e.unalias(), exp.Column) for e in first.expressions]
+    # Values are inserted by position. Give every position a name of its own that is no column's name,
+    # so that it can be traced without its alias being mistaken for a column.
+    positions = [f"position_{i + 1}_of_the_select_list" for i in range(len(names))]
+    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions)])
+    return [_row(pkg.name, task.name, table, name, tree_column_trace(select, positions[i], cat, "INSERT ... SELECT"), plain=plain[i])
+            for i, name in enumerate(names)]
+
+
+def _merge_rows(pkg, task, cat, table, ast):
+    """Each target column of a MERGE is set by its UPDATE and INSERT branches."""
+    using, whens = ast.args.get("using"), ast.args.get("whens")
+    if using is None or whens is None:
+        return _untraced(pkg, task, table, "MERGE statement without a USING source or WHEN branches")
+    source_alias, target_alias = (using.alias_or_name or "").lower(), (ast.this.alias_or_name or "").lower()
+    cte_names = {c.alias.lower() for c in ast.find_all(exp.CTE)}
+
+    def from_source(name):
+        if isinstance(using, exp.Subquery):
+            return tree_column_trace(_with_ctes(using.this, ast), name, cat, "MERGE source")
+        if isinstance(using, exp.Table) and using.name and using.name.lower() in cte_names:
+            return tree_column_trace(_with_ctes(exp.select(exp.column(name)).from_(exp.to_table(using.name)), ast), name, cat, "MERGE source")
+        if isinstance(using, exp.Table) and using.name:
+            return Trace(sources={f"{_table_name(cat, using)}.{name}"})
+        return Trace(notes=["MERGE source is neither a table nor a query"])
+
+    def from_expression(expression):
+        out = Trace()
+        if expression.find(exp.Select) is not None:
+            out.notes.append(f"MERGE sets the column from a subquery, which is not traced: {_one_line(expression.sql('tsql'))[:80]}")
+            return out
+        columns = list(expression.find_all(exp.Column))
+        if not columns:
+            out.values.append(_sql_value(expression))
+        for col in columns:
+            qualifier = (col.table or "").lower()
+            if qualifier and qualifier == source_alias != target_alias:
+                out.add(from_source(col.name))
+            elif qualifier and qualifier == target_alias != source_alias:
+                out.sources.add(f"{table}.{col.name}")  # the value the target row had before
+            elif qualifier in ("", source_alias):  # it is a column of the target or of the source, and the statement does not say which
+                candidates = from_source(col.name).demoted(f"MERGE does not say whether column {col.name} is the target's or the source's; {VERIFY}")
+                candidates.possible.add(f"{table}.{col.name}")
+                out.add(candidates)
+            else:
+                out.notes.append(f"MERGE refers to {col.sql('tsql')}, which is neither its target nor its source")
+        return out
+
+    assigned, spelled, rows = {}, {}, []  # target column in lower case -> [expression]; -> its first spelling
+
+    def assign(name, expression):
+        spelled.setdefault(name.lower(), name)
+        assigned.setdefault(name.lower(), []).append(expression)
+
+    for when in whens.expressions:
+        then = when.args.get("then")
+        if isinstance(then, exp.Update):
+            for eq in then.expressions:
+                if isinstance(eq, exp.EQ):
+                    assign(eq.this.name, eq.expression)
+        elif isinstance(then, exp.Insert):
+            cols = then.this.expressions if then.this is not None else []
+            values = then.expression.expressions if then.expression is not None else []
+            if cols and len(cols) == len(values):
+                for c, v in zip(cols, values):
+                    assign(c.name, v)
+            else:  # nothing is skipped: say that the inserted columns cannot be named
+                rows += _untraced(pkg, task, table, "MERGE inserts a row without a column list that lines up with its values")
+    if not assigned and not rows:
+        return _untraced(pkg, task, table, "MERGE statement sets no columns")
+    for key in sorted(assigned):
+        trace = Trace()
+        for expression in assigned[key]:
+            trace.add(from_expression(expression))
+        rows.append(_row(pkg.name, task.name, table, spelled[key], trace, plain=all(isinstance(e, exp.Column) for e in assigned[key])))
+    return rows
+
+
+UNTRACED_STATEMENTS = {"update": "UPDATE statements are not traced", "select": "SELECT ... INTO is not traced"}
+
+
+def column_lineage(packages):
+    """One row per destination column of every data flow, and per target column of INSERT ... SELECT and MERGE statements.
+
+    Anything else that writes columns gets a single row with target column "*" and the reason it is not traced.
+    """
+    rows = []
+    for pkg in packages:
+        for task in pkg.tasks:
+            if task.dataflow:
+                tracer = FlowTracer(pkg, task)
+                feeds_something = {source for source, _output, _target in task.dataflow.edges}
+                for comp in task.dataflow.components.values():
+                    if comp.kind in ("destination", "file_destination"):
+                        rows += tracer.destination_columns(comp)
+                    elif comp.kind in OPAQUE and comp.in_lineage and comp.ref not in feeds_something:
+                        note = (f"'{comp.name}' ({OPAQUE[comp.kind]}) ends the data flow with {len(comp.in_lineage)} column(s); "
+                                "this tool does not read where it writes them")
+                        rows.append(_row(pkg.name, task.name, "", "*", Trace(notes=[note]), component=comp.name))
+            elif task.kind == "sql" and task.sql:
+                cat = catalog_of(pkg.connections.get(task.connection))
+                for kind, target, _srcs, ast, _raw in sqlx.classify(task.sql):
+                    if kind in ("insert_select", "merge") and target and ast is not None:
+                        trace_statement = _insert_select_rows if kind == "insert_select" else _merge_rows
+                        rows += trace_statement(pkg, task, cat, f"{cat}.{target}", ast)
+                    elif kind == "update" and target or kind == "select" and ast is not None and ast.args.get("into") is not None:
+                        table = f"{cat}.{target}" if target else f"{cat}.{sqlx.norm_table(ast.args['into'].this.sql('tsql'))}"
+                        rows += _untraced(pkg, task, table, UNTRACED_STATEMENTS[kind])
+    return rows
+
+
+def summary(rows):
+    kinds = Counter(r["kind"] for r in rows)
+    return {"columns": len(rows),
+            "traced_to_source_columns": sum(kinds[k] for k in ("copied", "renamed", "derived", "constant", "generated")),
+            "ends_at_procedure": kinds["procedure"],
+            "needs_verification": kinds["uncertain"],
+            "partly_unresolved": kinds["partial"],
+            "unresolved": kinds["unresolved"]}
+
+
+def _names(column, wanted):
+    """True if `column` is the wanted column: the full name, or its end from a dot (so the catalog may be left out)."""
+    column = column.lower()
+    return column == wanted or column.endswith((f".{wanted}", f" {wanted}"))
+
+
+def impact(rows, source_column):
+    """Target columns made from a source column: (certainly, possibly).
+
+    A target that is itself read by another flow is followed further. A dependency is
+    certain only if every step to it is certain. Names are compared without case.
+    """
+    certain, possible, done = set(), set(), set()
+    todo = [(source_column.lower(), True)]
+    while todo:
+        wanted, sure = todo.pop()
+        if (wanted, sure) in done:
+            continue
+        done.add((wanted, sure))
+        for r in rows:
+            direct = any(_names(s, wanted) for s in r["sources"])
+            if r["target_column"] == "*" or not (direct or any(_names(s, wanted) for s in r["possible_sources"])):
+                continue
+            target = (r["target_table"], r["target_column"])
+            (certain if sure and direct else possible).add(target)
+            todo.append((f"{target[0]}.{target[1]}".lower(), sure and direct))
+    return sorted(certain), sorted(possible - certain)
+
+
+def is_known_column(rows, source_column):
+    """True if the column is read anywhere in the traced lineage."""
+    wanted = source_column.lower()
+    return any(_names(s, wanted) for r in rows for s in r["sources"] + r["possible_sources"])
+
+
+def write_csv(rows, path):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["package", "task", "component", "target_table", "target_column", "kind", "sources", "possible_sources", "value", "via", "note"])
+        for r in rows:
+            w.writerow([r["package"], r["task"], r["component"], r["target_table"], r["target_column"], r["kind"], "; ".join(r["sources"]),
+                        "; ".join(r["possible_sources"]), r["value"], "; ".join(r["via"]), r["note"]])

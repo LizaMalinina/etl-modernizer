@@ -135,6 +135,10 @@ class Component:
     col_map: list = field(default_factory=list)  # destinations: [(pipeline column, table column, dtype)]
     in_types: dict = field(default_factory=dict)  # input column name -> SSIS data type, when the package records it
     inputs: dict = field(default_factory=dict)  # input name -> [(column name, props)], for components with several inputs
+    # Column identities, for column-level lineage. SSIS names every pipeline column by the refId of the
+    # output column that produced it; an input column carries that id as its lineageId.
+    out_ids: dict = field(default_factory=dict)  # output column refId -> (output name, column name, external column name or "")
+    in_lineage: list = field(default_factory=list)  # [(input column refId, column name, lineageId, props + usageType, externalColumn)]
     dynamic: str = ""  # why the table or query is only known at run time, if so
 
 
@@ -262,8 +266,21 @@ def _component(el):
             col_map.append((ic.get("cachedName") or ic.get("name") or "", target[0], target[1]))
     in_types = {ic.get("cachedName") or ic.get("name") or "": ic.get("cachedDataType") for ic in el.findall("inputs/input/inputColumns/inputColumn") if ic.get("cachedDataType")}
     inputs = {i.get("name"): [(ic.get("cachedName") or ic.get("name") or "", _props(ic)) for ic in i.findall("inputColumns/inputColumn")] for i in el.findall("inputs/input")}
+    out_ids = {}
+    for o in el.findall("outputs/output"):
+        if o.get("isErrorOut") == "true":
+            continue
+        external = {x.get("refId"): x.get("name") for x in o.findall("externalMetadataColumns/externalMetadataColumn")}
+        for oc in o.findall("outputColumns/outputColumn"):
+            out_ids[oc.get("lineageId") or oc.get("refId")] = (o.get("name"), oc.get("name"), external.get(oc.get("externalMetadataColumnId"), ""))
+    in_lineage = []
+    for ic in el.findall("inputs/input/inputColumns/inputColumn"):
+        facts = _props(ic)
+        facts["usageType"] = ic.get("usageType") or ""  # readWrite: the component may change the column in place
+        facts["externalColumn"] = ext.get(ic.get("externalMetadataColumnId"), ("",))[0]  # the table column it is written to
+        in_lineage.append((ic.get("refId") or "", ic.get("cachedName") or ic.get("name") or "", ic.get("lineageId") or "", facts))
     return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
-                     in_types=in_types, inputs=inputs)
+                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage)
 
 
 def _dataflow(pipeline):
@@ -443,7 +460,7 @@ def parse_folder(folder):
     renamed to their path relative to `folder` so that each name is unique.
     """
     folder = Path(folder)
-    files = [folder] if folder.is_file() else sorted(folder.rglob("*.dtsx"))
+    files = [folder] if folder.is_file() else sorted(folder.rglob("*.dtsx"), key=lambda p: p.as_posix())  # the same order on every operating system
     if folder.is_file():
         folder = folder.parent
     project = {}
