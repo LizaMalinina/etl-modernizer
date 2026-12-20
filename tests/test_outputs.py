@@ -177,3 +177,34 @@ def test_the_sample_estate_aggregate_is_generated(packages):
     balance = next(m for m in gen.models if m["name"] == "fct_gl_balance")
     sql = " ".join(" ".join(body.split()) for _name, body in balance["ctes"])
     assert "sum(Amount) as Amount from apply_allocation_rules group by AccountCode, PeriodKey" in sql
+
+
+def test_the_parser_reads_length_precision_and_scale():
+    from modernizer.dtsx import ColumnType
+    real = Path(__file__).resolve().parent / "fixtures" / "real" / "ssis-2017-cookbook" / "Chapter06" / "Solution" / "SSISCookbook"
+    address = next(p for p in parse_folder(real) if p.name == "StgAddress")
+    convert = next(c for t in address.tasks if t.dataflow for c in t.dataflow.components.values() if c.kind == "convert")
+    output = convert.outputs[0].name
+    assert convert.stated_type(output, "City") == ColumnType("str", length=30) and convert.stated_type(output, "AddressLine1").length == 60
+    assert convert.stated_type(output, "no such column") is None
+
+
+@pytest.mark.parametrize("target, text, number", [("duckdb", "TEXT(30)", "DECIMAL(12, 3)"), ("fabric", "VARCHAR(30)", "DECIMAL(12, 3)")])
+def test_a_conversion_keeps_the_length_and_precision_the_package_states(target, text, number):
+    from modernizer.dtsx import ColumnType
+    link = "#{Package\\Flow\\S.Outputs[Out].Columns[%s]}"
+    convert = flow_component("Convert", "convert", outs=[("CityText", {"SourceInputColumnLineageID": link % "City"}), ("Price", {"SourceInputColumnLineageID": link % "Amount"}),
+                                                         ("Bare", {"SourceInputColumnLineageID": link % "Amount"})])
+    convert.outputs[0].columns[:] = [("CityText", "str", convert.outputs[0].columns[0][2]), ("Price", "numeric", convert.outputs[0].columns[1][2]),
+                                     ("Bare", "numeric", convert.outputs[0].columns[2][2])]
+    convert.out_types.update({("Out", "CityText"): ColumnType("str", length=30), ("Out", "Price"): ColumnType("numeric", precision=12, scale=3)})
+    flow = DataFlow(components={c.ref: c for c in (
+        flow_component("S", "source", {"OpenRowset": "[stg].[S]"}, outs=[("City", {}), ("Amount", {})]), convert,
+        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactT]"}, ins=["CityText", "Price", "Bare"],
+                       col_map=[("CityText", "CityText", "str"), ("Price", "Price", "numeric"), ("Bare", "Bare", "numeric")]))},
+        edges=[("S", "Out", "Convert"), ("Convert", "Out", "Dest")])
+    packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Flow", "dataflow", "", dataflow=flow)], [])]
+    model = next(m for m in Generator(packages, assess(packages), target).run().models if m["folder"] == "marts")
+    sql = "\n".join(body for _name, body in model["ctes"])
+    assert f"cast(City as {text}) as CityText" in sql and f"cast(Amount as {number}) as Price" in sql
+    assert "cast(Amount as DECIMAL(18, 4)) as Bare" in sql  # no precision stated: the default shape, as before

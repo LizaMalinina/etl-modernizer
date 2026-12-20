@@ -53,9 +53,19 @@ class Generator:
             return name
         return exp.to_identifier(name or "", quoted=True).sql(dialect=self.dialect)
 
-    def sqltype(self, ssis_type):
-        """Target-dialect type for an SSIS column type; text when the type is unknown."""
-        return sqlx.render_type(DTYPES.get(ssis_type, "varchar"), self.dialect)
+    def sqltype(self, ssis_type, stated=None):
+        """Target-dialect type for an SSIS column type; text when the type is unknown.
+
+        stated: the column's full type from the package (dtsx.ColumnType). Its length, precision
+        and scale are used; without it a number gets the widest common shape and text no length.
+        """
+        generic = DTYPES.get(ssis_type, "varchar")
+        if stated is not None and stated.code == ssis_type:
+            if ssis_type == "numeric" and stated.precision:
+                generic = f"numeric({stated.precision},{stated.scale})"
+            elif ssis_type in ("str", "wstr") and stated.length:
+                generic = f"varchar({stated.length})"
+        return sqlx.render_type(generic, self.dialect)
 
     def placeholder(self, cols, comment):
         """A CTE body with the right column names and types and no rows."""
@@ -312,12 +322,12 @@ class Generator:
                 for o in c.outputs:
                     for name, dt, p in o.columns:
                         m = re.search(r"Columns\[(.+?)\]\}?$", p.get("SourceInputColumnLineageID", ""))
-                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt)}) as {self.q(name)}")
+                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt, c.stated_type(o.name, name))}) as {self.q(name)}")
                         new.append(name)
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "union":
                 # Union All maps each input's columns to its output columns by name; unmapped ones are NULL
-                out_cols = [(nm, dt) for o in c.outputs for nm, dt, _p in o.columns]
+                out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
                 branches, mapped_all = [], bool(out_cols)
                 for (a, o), u in zip(df.upstream(ref), ups):
                     mapping = {}
@@ -327,12 +337,12 @@ class Generator:
                             mapping[hit.group(1)] = nm
                     if out_cols and mapping:
                         sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
-                               else f"cast(null as {self.sqltype(dt)}) as {self.q(nm)}" for nm, dt in out_cols]
+                               else f"cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in out_cols]
                         branches.append("select\n" + ind(",\n".join(sel)) + f"\nfrom {u}")
                     else:
                         mapped_all = False
                         branches.append(f"select * from {u}")
-                return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt in out_cols] if mapped_all else pcols)
+                return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt, _stated in out_cols] if mapped_all else pcols)
             if c.kind == "merge_join":
                 jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
                 notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
@@ -356,12 +366,12 @@ class Generator:
             notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
             # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
             have = {x.lower() for x in pcols or []}
-            added = list(dict.fromkeys((nm, dt) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
-            extra = "".join(f",\n    cast(null as {self.sqltype(dt)}) as {self.q(nm)}" for nm, dt in added)
+            added = list(dict.fromkeys((nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
+            extra = "".join(f",\n    cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in added)
             if added:
-                notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt in added)}: emitted as nulls")
+                notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt, _stated in added)}: emitted as nulls")
             return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
-                       (pcols + [nm for nm, _dt in added]) if pcols else None)
+                       (pcols + [nm for nm, _dt, _stated in added]) if pcols else None)
 
         last = build(end_ref, end_out)
         return ctes, last, cols_of.get(last), notes, tests, rank[0], extras
