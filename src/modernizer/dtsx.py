@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -620,13 +621,23 @@ def _read_xml(path):
     """Parse an XML file, refusing document type declarations.
 
     Packages come from outside; a DTD is never part of a .dtsx file and is the
-    vehicle for entity-expansion attacks, so its presence is treated as an error.
+    vehicle for entity-expansion attacks, so its presence is treated as an
+    error. The parser itself reports the declaration, whatever the encoding of
+    the file: searching the bytes for "<!DOCTYPE" misses UTF-16 without a byte
+    order mark.
     """
     data = Path(path).read_bytes()
-    # the whole file is checked: a declaration may follow a long comment
-    text = data.decode("utf-16", "ignore") if data[:2] in (b"\xff\xfe", b"\xfe\xff") else data.decode("utf-8", "ignore")
-    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+
+    def refuse(*_declaration):
         raise ValueError("document type declarations are not allowed in a package file")
+
+    checker = expat.ParserCreate()
+    checker.StartDoctypeDeclHandler = refuse
+    checker.EntityDeclHandler = refuse
+    try:
+        checker.Parse(data, True)
+    except expat.ExpatError:
+        pass  # not well formed: the parse below reports that
     return ET.fromstring(data)
 
 

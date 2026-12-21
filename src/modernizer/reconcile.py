@@ -22,6 +22,7 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 
+from . import safetext
 from .sqlx import TableId, _tname, is_plain_identifier, table_id
 
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
@@ -220,7 +221,7 @@ def write(gen, project_dir, out_dir):
                          "caveats": "no query pair: compare the exported file with the model by hand"})
             continue
         cols, basis = model_columns(m)
-        head = f"-- Reconciliation for {m.name} against {m.table} (columns {basis}).\n"
+        head = safetext.one_line(f"-- Reconciliation for {m.name} against {m.table} (columns {basis}).") + "\n"
         (out_dir / "old" / f"{m.name}.sql").write_text(
             head + "-- Run on the old SQL Server and save the result as old/" + m.name + ".csv.\n" + old_query(m.table, cols), encoding="utf-8")
         caveats = []
@@ -229,9 +230,10 @@ def write(gen, project_dir, out_dir):
         except Exception as e:  # one odd column name must not stop the whole assessment
             new_sql = new_query(m.name, [], gen.dialect)
             caveats.append(f"new-side query has the row count only: its column checks could not be written ({type(e).__name__})")
+        # dbt renders an analysis like a model: text from the package must not be taken for Jinja
         (project_dir / "analyses" / "reconciliation" / f"reconcile_{m.name}.sql").write_text(
-            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m.name + ".csv.\n" + new_sql,
-            encoding="utf-8")
+            safetext.literal(head) + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m.name + ".csv.\n"
+            + safetext.body(new_sql), encoding="utf-8")
         if m.rank == 2:
             caveats.append("model needs manual work: expect differences until its TODOs are resolved")
         if m.gap_cols:
@@ -242,7 +244,7 @@ def write(gen, project_dir, out_dir):
     with open(out_dir / "models.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["model", "old_table", "columns", "basis", "caveats"], lineterminator="\n")
         w.writeheader()
-        w.writerows(rows)
+        w.writerows({key: safetext.csv_cell(value) for key, value in row.items()} for row in rows)
     (out_dir / "RUNBOOK.md").write_text(runbook(), encoding="utf-8")
     return rows
 

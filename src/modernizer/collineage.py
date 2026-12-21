@@ -34,7 +34,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.lineage import lineage
 
-from . import sqlx
+from . import safetext, sqlx
 from .assess import catalog_of, comp_tables, dest_table, upstream_components
 
 REF = re.compile(r"#\{([^}]+)\}")
@@ -727,5 +727,6 @@ def write_csv(rows, path):
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["package", "task", "component", "target_table", "target_column", "kind", "sources", "possible_sources", "value", "via", "note"])
         for r in rows:
-            w.writerow([r["package"], r["task"], r["component"], r["target_table"], r["target_column"], r["kind"], "; ".join(r["sources"]),
-                        "; ".join(r["possible_sources"]), r["value"], "; ".join(r["via"]), r["note"]])
+            w.writerow([safetext.csv_cell(cell) for cell in (
+                r["package"], r["task"], r["component"], r["target_table"], r["target_column"], r["kind"], "; ".join(r["sources"]),
+                "; ".join(r["possible_sources"]), r["value"], "; ".join(r["via"]), r["note"])])

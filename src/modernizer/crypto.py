@@ -20,6 +20,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import safetext
+
 PQ_GROUPS = ("MLKEM", "KYBER", "FRODO", "BIKE", "HQC")
 PQ_SIGS = ("ML-DSA", "MLDSA", "DILITHIUM", "SLH-DSA", "SPHINCS", "FALCON")
 
@@ -256,4 +258,4 @@ def write_csv(rows, path):
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
-        w.writerows(rows)
+        w.writerows({key: safetext.csv_cell(value) for key, value in row.items()} for row in rows)
