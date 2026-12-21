@@ -92,7 +92,8 @@ def new_query(model, columns, dialect, relation=None):
     ref = "zzrefmodelzz"
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {ref}"]
     for col, dtype in columns:
-        ident = exp.to_identifier(col, quoted=not is_plain_identifier(col)).sql(dialect="postgres")
+        # written for PostgreSQL first and transpiled, so the name must be plain for both
+        ident = exp.to_identifier(col, quoted=not (is_plain_identifier(col, "postgres") and is_plain_identifier(col, dialect))).sql(dialect="postgres")
         for check, _old, new in _checks(col, type_class(dtype)):
             literal = check.replace("'", "''")
             parts.append(f"select '{literal}', cast({new.format(c=ident)} as varchar(60)) from {ref}")

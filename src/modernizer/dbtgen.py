@@ -97,7 +97,7 @@ class Flow:
     def add(self, key, name, sql, cols):
         """Add a CTE and return its name, which is unique in the model and a plain identifier."""
         n = sqlx.snake(name)
-        if not sqlx.is_plain_identifier(n):  # a CTE name must not start with a digit or be a reserved word
+        if not sqlx.is_plain_identifier(n, self.dialect):  # a CTE name must not start with a digit or be a reserved word
             n = f"step_{n}"
         base, i = n, 2
         while n in self.used:
@@ -454,7 +454,7 @@ class Generator:
 
     def q(self, name):
         """Column name as it must be written in the target dialect (quoted when it is not a plain identifier)."""
-        if sqlx.is_plain_identifier(name or ""):
+        if sqlx.is_plain_identifier(name or "", self.dialect):
             return name
         return exp.to_identifier(name or "", quoted=True).sql(dialect=self.dialect)
 
@@ -819,12 +819,16 @@ class Generator:
             key = m.key
             for c in missing:
                 if re.search(r"(key|_sk|_id)$", c, flags=re.I) and key:
-                    cast = " || '|' || ".join(f"cast({k} as varchar)" for k in key)
-                    expr = sqlglot.transpile(f"md5({cast})", read="postgres", write=self.dialect)[0]
-                    m.gap_cols.append(f"{expr} as {c}")
+                    # The key columns are quoted while the expression is built, then written as the target needs them:
+                    # a key called "Customer No" or "Order" must not break the expression.
+                    cast = " || '|' || ".join(f"cast({exp.to_identifier(k, quoted=True).sql('postgres')} as text)" for k in key)
+                    tree = sqlglot.parse_one(f"md5({cast})", read="postgres")
+                    for identifier in tree.find_all(exp.Identifier):
+                        identifier.set("quoted", not sqlx.is_plain_identifier(identifier.this, self.dialect))
+                    m.gap_cols.append(f"{tree.sql(dialect=self.dialect)} as {self.q(c)}")
                     m.notes.append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
                 elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m.extras:
-                    m.gap_cols.append(f"1 as {c}")
+                    m.gap_cols.append(f"1 as {self.q(c)}")
                     m.notes.append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
                 else:
                     m.notes.append(f"column {c} is read by other models but not produced here: add it by hand")

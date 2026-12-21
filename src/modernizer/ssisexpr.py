@@ -12,7 +12,7 @@ import re
 import sqlglot
 from sqlglot import exp
 
-from .sqlx import snake
+from .sqlx import is_plain_identifier, snake
 
 
 def translate_expr(expr, dialect):
@@ -29,6 +29,8 @@ def translate_expr_ex(expr, dialect):
         if dialect in ("tsql", "fabric"):
             tree, extra = _for_tsql(tree)
             reasons = reasons + [r for r in extra if r not in reasons]
+        for column in tree.find_all(exp.Column):  # quote a column name where this target needs it, and only there
+            column.this.set("quoted", not is_plain_identifier(column.name, dialect))
         sql = tree.sql(dialect=dialect)
     except Exception:
         reasons = reasons + [f"could not be rewritten for {dialect}"]
@@ -281,7 +283,11 @@ class _ExprParser:
 
     @staticmethod
     def column(name):
-        return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else '"' + name.replace('"', '""') + '"'
+        """A column in the generic SQL the parser writes: quoted unless the name is plain for every target.
+
+        A column called User or Order must not be read as a keyword. translate_expr_ex decides the quoting again for its target.
+        """
+        return name if is_plain_identifier(name) else '"' + name.replace('"', '""') + '"'
 
     def function(self, name):
         upper = name.upper()
