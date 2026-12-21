@@ -163,7 +163,7 @@ def test_column_classes_are_read_from_create_table_scripts(tmp_path):
 
 def sql_model(tmp_path, sql, ddl=None):
     from modernizer.assess import assess
-    from modernizer.dbtgen import Generator, Model
+    from modernizer.dbtgen import Generator
     from modernizer.dtsx import Connection, Package, Task
     packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Load", "sql", "", sql=sql, connection="DWH")], [])]
     classes = {}

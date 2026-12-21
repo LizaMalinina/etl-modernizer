@@ -5,7 +5,16 @@ from pathlib import Path
 import pytest
 
 import modernizer
-from modernizer.dtsx import Component, Conversion, Derivation, DimensionRoles, Lookup, Output, column_facts, parse_folder
+from modernizer.dtsx import (
+    Component,
+    Conversion,
+    Derivation,
+    DimensionRoles,
+    Lookup,
+    Output,
+    column_facts,
+    parse_folder,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 # Property names of the SSIS package format, and the two keys the parser adds to an input column.

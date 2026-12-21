@@ -1,13 +1,12 @@
 """A column whose name is a reserved word on the target is quoted there, and only there (issue 27)."""
 import pytest
 import sqlglot
+from test_outputs import flow_component, generated, rows_of
 
 from modernizer import reconcile, sqlx, ssisexpr
 from modernizer.assess import assess
 from modernizer.dbtgen import Generator
 from modernizer.dtsx import Connection, Package, Task
-
-from test_outputs import flow_component, generated, rows_of
 
 
 @pytest.mark.parametrize("word,reserved_on", [

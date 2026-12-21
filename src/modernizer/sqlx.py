@@ -9,6 +9,11 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 
+# What the SQL library raises on a statement it cannot handle: its own errors, and the plain errors of
+# code paths that did not expect the input. Catching exactly these keeps a programming error in this
+# tool visible instead of turning it into "could not be parsed".
+SQL_ERRORS = (sqlglot.errors.SqlglotError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError)
+
 
 def snake(s):
     s = re.sub(r"[\[\]\"`]", "", s or "")
@@ -91,7 +96,7 @@ def is_plain_identifier(name, dialect=None):
         return False
     try:
         tree = sqlglot.parse_one(f"select {name} from t")
-    except Exception:
+    except SQL_ERRORS:
         return False
     first = tree.expressions[0] if isinstance(tree, exp.Select) and tree.expressions else None
     return isinstance(first, exp.Column) and first.name.lower() == name.lower() and not first.table and tree.find(exp.From) is not None
@@ -101,7 +106,7 @@ def render_type(sql_type, dialect):
     """A generic type name ('varchar(50)', 'boolean', 'timestamp') as the target dialect writes it."""
     try:
         dt = exp.DataType.build(sql_type, dialect="postgres")
-    except Exception:
+    except SQL_ERRORS:
         return sql_type
     if dialect in ("tsql", "fabric") and dt.is_type(*exp.DataType.TEXT_TYPES) and not dt.expressions:
         return "VARCHAR(MAX)"  # a bare varchar is 30 characters in a T-SQL cast
@@ -197,7 +202,7 @@ def classify(sql):
     out = []
     try:
         stmts = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
-    except Exception:
+    except SQL_ERRORS:
         loaded = insert_exec(sql)  # the parser does not read INSERT ... EXEC
         if loaded and ";" not in sql.strip().rstrip(";"):
             return [("insert_exec", loaded[0], [], None, sql)]
@@ -240,7 +245,7 @@ def source_kind(sql):
         return "proc"  # also "SET NOCOUNT ON; EXEC dbo.p ?"
     try:
         statements = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
-    except Exception:
+    except SQL_ERRORS:
         return "unparsed"
     if len(statements) != 1:
         return "unparsed"  # a batch (DECLARE ...; SELECT ...) cannot sit inside a model as it is
@@ -253,7 +258,7 @@ def source_kind(sql):
 def source_tables(sql):
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
-    except Exception:
+    except SQL_ERRORS:
         return []
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
     return sorted({_tname(t) for t in tree.find_all(exp.Table) if t.name and t.name not in ctes and not _is_temp(t)})
@@ -324,7 +329,7 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
     notes, params = [], []
     try:
         tree = sqlglot.parse_one(select_ast_or_sql, read="tsql") if isinstance(select_ast_or_sql, str) else select_ast_or_sql.copy()
-    except Exception as e:  # keep the original, flag it
+    except SQL_ERRORS as e:  # keep the original, flag it
         return str(select_ast_or_sql), [f"could not parse SQL ({type(e).__name__}); kept verbatim"], []
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
     mapping = {}
@@ -361,7 +366,7 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
             notes.append(f"{unknown} '+' between columns of unknown type kept as addition: use || if they are text")
     try:
         sql = tree.sql(dialect=dialect, pretty=True)
-    except Exception as e:
+    except SQL_ERRORS as e:
         sql = tree.sql(dialect="tsql", pretty=True)
         notes.append(f"could not transpile to {dialect} ({type(e).__name__}); left as T-SQL")
     for key, jinja in mapping.items():

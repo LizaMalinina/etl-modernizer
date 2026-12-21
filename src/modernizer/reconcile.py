@@ -23,7 +23,7 @@ import sqlglot
 from sqlglot import exp
 
 from . import safetext
-from .sqlx import TableId, _tname, is_plain_identifier, table_id
+from .sqlx import SQL_ERRORS, TableId, _tname, is_plain_identifier, table_id
 
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
 TEXT = {"str", "wstr"}
@@ -132,7 +132,7 @@ def classes_from_ddl(path):
                 continue
             try:
                 statements = [s for s in sqlglot.parse(batch, read="tsql") if s is not None]
-            except Exception:
+            except SQL_ERRORS:
                 unread += 1
                 continue
             for statement in statements:
@@ -228,7 +228,7 @@ def write(gen, project_dir, out_dir):
         caveats = []
         try:
             new_sql = new_query(m.name, cols, gen.dialect)
-        except Exception as e:  # one odd column name must not stop the whole assessment
+        except SQL_ERRORS as e:  # one odd column name must not stop the whole assessment
             new_sql = new_query(m.name, [], gen.dialect)
             caveats.append(f"new-side query has the row count only: its column checks could not be written ({type(e).__name__})")
         # dbt renders an analysis like a model: text from the package must not be taken for Jinja

@@ -1,12 +1,14 @@
-"""Render the assessment as one self-contained HTML page."""
+"""Render the assessment for people: the HTML page, the lineage picture in it, and the Mermaid file."""
 from __future__ import annotations
 
 import os
+import re
+from collections import defaultdict
 from datetime import date, datetime, timezone
 
 from jinja2 import Template
 
-from .assess import lineage_svg
+from . import sqlx
 
 TEMPLATE = Template(r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -103,7 +105,7 @@ confidential. P0 is a problem today, with or without quantum computers. P1 means
 plus {{ effort.hours_per_package_fixed }}h per package for reconciliation testing, plus {{ effort.project_overhead_pct }}% project overhead. Range is ±{{ effort.range_pct }}%.</li>
 <li>The manual baseline assumes {{ effort.manual_baseline_hours_per_point }}h per point for everything. Both sets of rates are starting assumptions in <code>effort.yml</code>
 and should be calibrated on the first two or three real migrations.</li>
-<li>Stored procedures and script code are counted but not read: their bodies need a separate look.</li>
+<li>{% if procedures_sized %}Stored procedure calls were sized from the procedure source given with <code>--procedures</code>: a count of their statements by pattern, not a translation. Script code is counted but not read.{% else %}Stored procedures and script code are counted but not read: their bodies need a separate look.{% endif %}</li>
 <li>Row volumes, run times and data quality are not visible in package files and are not part of this estimate.</li>
 <li>Generated SQL is a draft. Every model carries a status and a TODO list; none should go live without reconciliation against the old table.</li>
 </ul></div>
@@ -133,4 +135,86 @@ def render(result, gen, crypto_rows, dialect, title="SSIS migration assessment")
         title=title, today=report_date().isoformat(), dialect=NAMES.get(dialect, dialect), t=result["totals"], packages=result["packages"],
         orchestrators=result["orchestrators"], hotspots=result["hotspots"], lineage=lineage_svg(result["edges"]),
         models=sorted(gen.models, key=lambda m: (m.folder, m.name)), n_sources=sum(len(s["tables"]) for s in gen.sources.values()),
-        n_tests=n_tests, n_snapshots=len(gen.snapshots), n_singular=len(gen.tests), crypto=crypto_rows, effort=result["effort"])
+        n_tests=n_tests, n_snapshots=len(gen.snapshots), n_singular=len(gen.tests), crypto=crypto_rows, effort=result["effort"],
+        procedures_sized=any(i["kind"] in ("proc_dml", "proc_query", "proc_repeat") for i in result["items"]))
+
+
+def mermaid(edges):
+    def nid(t):
+        return re.sub(r"[^A-Za-z0-9]", "_", t)
+
+    cats = defaultdict(set)
+    for e in edges:
+        for t in (e["src"], e["dst"]):
+            cats[sqlx.TableId.parse(t).catalog].add(t)
+    out = ["flowchart LR"]
+    for cat, ts in sorted(cats.items()):
+        out.append(f"  subgraph {nid(cat)}[{cat}]")
+        out += [f'    {nid(t)}["{sqlx.TableId.parse(t).in_catalog}"]' for t in sorted(ts)]
+        out.append("  end")
+    seen = set()
+    for e in edges:
+        k = (e["src"], e["dst"])
+        if k not in seen:
+            seen.add(k)
+            out.append(f"  {nid(e['src'])} --> {nid(e['dst'])}")
+    return "\n".join(out)
+
+
+PALETTE = ["#0b5cad", "#1f8a5b", "#8a5cd6", "#c98a12", "#5b6b7a", "#c2413b"]
+
+
+def lineage_svg(edges):
+    """Layered left-to-right lineage as inline SVG (no external libraries, works offline)."""
+    from html import escape
+    pairs = sorted({(e["src"], e["dst"]) for e in edges if e["src"] != e["dst"]})
+    nodes = sorted({n for p in pairs for n in p})
+    if not nodes:
+        return "<p>No table lineage found.</p>"
+    ins = {n: [a for a, b in pairs if b == n] for n in nodes}
+    depth = {}
+
+    def d(n, stack=()):
+        if n in depth:
+            return depth[n]
+        if n in stack:
+            return 0
+        depth[n] = 1 + max((d(a, stack + (n,)) for a in ins[n]), default=-1)
+        return depth[n]
+    for n in nodes:
+        d(n)
+    cats = sorted({sqlx.TableId.parse(n).catalog for n in nodes})
+    colour = {c: PALETTE[i % len(PALETTE)] for i, c in enumerate(cats)}
+    cols = {}
+    for n in nodes:
+        cols.setdefault(depth[n], []).append(n)
+    w, h, gx, gy, top = 200, 40, 90, 12, 34
+    pos = {}
+    order = {}
+    for k in sorted(cols):
+        # order by average position of parents to reduce crossings
+        cols[k].sort(key=lambda n: (sum(order.get(a, 0) for a in ins[n]) / len(ins[n]) if ins[n] else 0, n))
+        for i, n in enumerate(cols[k]):
+            order[n] = i
+            pos[n] = (k * (w + gx) + 4, top + i * (h + gy))
+    width = (max(cols) + 1) * (w + gx) - gx + 8
+    height = top + max(len(v) for v in cols.values()) * (h + gy) + 6
+    out = [f'<svg viewBox="0 0 {width} {height}" width="100%" style="max-width:{width}px;min-width:{min(width, 760)}px" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Table lineage">']
+    lx = 4
+    for c in cats:
+        out.append(f'<rect x="{lx}" y="6" width="11" height="11" rx="2" fill="{colour[c]}"/><text x="{lx + 16}" y="16" font-size="12" fill="#5b6b7a">{escape(c)}</text>')
+        lx += 30 + 7 * len(c)
+    for a, b in pairs:
+        x1, y1 = pos[a][0] + w, pos[a][1] + h / 2
+        x2, y2 = pos[b][0], pos[b][1] + h / 2
+        m = (x1 + x2) / 2
+        out.append(f'<path d="M{x1},{y1} C{m},{y1} {m},{y2} {x2},{y2}" fill="none" stroke="#9aa8b6" stroke-width="1.3"/>')
+    for n in nodes:
+        x, y = pos[n]
+        cat, rest = sqlx.TableId.parse(n).catalog, sqlx.TableId.parse(n).in_catalog
+        out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="#fff" stroke="{colour[cat]}" stroke-width="1.5"/>'
+                   f'<rect x="{x}" y="{y}" width="5" height="{h}" rx="2" fill="{colour[cat]}"/>'
+                   f'<text x="{x + 14}" y="{y + 17}" font-size="12.5" font-weight="600" fill="#14202b">{escape(rest)}</text>'
+                   f'<text x="{x + 14}" y="{y + 32}" font-size="10.5" fill="#5b6b7a">{escape(cat)}</text>')
+    out.append("</svg>")
+    return "".join(out)

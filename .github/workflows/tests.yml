@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run in progress; every commit on main is tested to the end.
 concurrency:
   group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -28,8 +29,12 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
+      # The pinned versions, so that a new release of a dependency cannot change a result unnoticed.
       - name: Install
-        run: pip install -e ".[demo]"
+        run: pip install -e ".[dev]" -c constraints.txt
+
+      - name: Lint
+        run: ruff check src tests tools
 
       # Unit tests, including the regression tests on real packages in tests/fixtures/real.
       - name: Tests
@@ -38,3 +43,22 @@ jobs:
       # Assess the sample estate, generate the DuckDB project and build it with dbt.
       - name: End-to-end demo
         run: bash tools/run_demo.sh
+
+
+  # File order, path separators and encodings differ on Windows: the tests run there too.
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[dev]" -c constraints.txt
+
+      - name: Tests
+        run: pytest -q

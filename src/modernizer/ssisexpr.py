@@ -12,7 +12,7 @@ import re
 import sqlglot
 from sqlglot import exp
 
-from .sqlx import is_plain_identifier, snake
+from .sqlx import SQL_ERRORS, is_plain_identifier, snake
 
 
 def translate_expr(expr, dialect):
@@ -32,7 +32,7 @@ def translate_expr_ex(expr, dialect):
         for column in tree.find_all(exp.Column):  # quote a column name where this target needs it, and only there
             column.this.set("quoted", not is_plain_identifier(column.name, dialect))
         sql = tree.sql(dialect=dialect)
-    except Exception:
+    except SQL_ERRORS:
         reasons = reasons + [f"could not be rewritten for {dialect}"]
     for token, name in variables.items():
         sql = re.sub(token, lambda _m, n=name: "{{ var('%s', 'null') }}" % n, sql, flags=re.I)

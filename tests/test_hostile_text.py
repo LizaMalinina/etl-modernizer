@@ -9,7 +9,15 @@ import sqlglot
 from modernizer import collineage, reconcile
 from modernizer.assess import assess
 from modernizer.dbtgen import Generator
-from modernizer.dtsx import Component, Connection, DataFlow, Output, Package, Task, parse_folder
+from modernizer.dtsx import (
+    Component,
+    Connection,
+    DataFlow,
+    Output,
+    Package,
+    Task,
+    parse_folder,
+)
 from modernizer.safetext import body, comment, csv_cell, jinja_string, literal
 
 INJECTION = "{{ run_query('create table main.made_by_a_name as select 42') }}"
@@ -20,7 +28,7 @@ LOOP = "{% for x in range(10) %} boom {% endfor %}"
 
 def hostile_estate():
     """One data flow and one SQL task whose names, expressions and literals all try to be something else."""
-    source = Component("Src", f"Read {{# not a comment #}} O'Brien", "source", "", {"OpenRowset": "[dbo].[O'Brien]"}, "ERP", [],
+    source = Component("Src", "Read {# not a comment #} O'Brien", "source", "", {"OpenRowset": "[dbo].[O'Brien]"}, "ERP", [],
                        [Output("Out", {}, [("k", "i4", {}), ("v", "i4", {})])])
     derived = Component("Der", SPLIT_NAME, "derived", "", {}, None, [("k", {}), ("v", {})],
                         [Output("Out", {}, [("Twice", "i4", {"FriendlyExpression": "v * 2\r\n  + UNKNOWN_FUNCTION(v)"}),

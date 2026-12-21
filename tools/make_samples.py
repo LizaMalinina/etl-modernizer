@@ -5,7 +5,8 @@ tool has something realistic to chew on in a demo. They are NOT real client
 packages. Run:  python tools/make_samples.py
 """
 from pathlib import Path
-from xml.sax.saxutils import escape, quoteattr as qa
+from xml.sax.saxutils import escape
+from xml.sax.saxutils import quoteattr as qa
 
 OUT = Path(__file__).resolve().parents[1] / "samples" / "ssis"
 NS = 'xmlns:DTS="www.microsoft.com/SqlServer/Dts"'

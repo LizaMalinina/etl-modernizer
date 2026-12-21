@@ -170,7 +170,7 @@ def tree_column_trace(tree, column, catalog, what):
 
     try:
         root = lineage(column, tree.copy(), schema=None, dialect="tsql")
-    except Exception:
+    except sqlx.SQL_ERRORS:
         root = None
     if root is None:
         # the column is not in the select list: it can only come through a star
@@ -216,7 +216,7 @@ def tree_column_trace(tree, column, catalog, what):
 def query_column_trace(sql, column, catalog, what="query"):
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
-    except Exception:
+    except sqlx.SQL_ERRORS:
         return Trace(notes=[f"{what}: could not be parsed"])
     return tree_column_trace(tree, column, catalog, what)
 
@@ -267,7 +267,7 @@ class FlowTracer:
         if comp.kind in OPAQUE and not column.links:
             # The component computes this column in code the package does not expose. It can only use
             # the columns it reads, so those are the candidates.
-            inputs = [l for _r, _n, l, _p in comp.in_lineage]
+            inputs = [read for _r, _n, read, _p in comp.in_lineage]
             if not inputs:
                 return Trace(via=[comp.name], notes=[f"computed by {OPAQUE[comp.kind]} '{comp.name}', which reads no input columns"])
             out = self._combine(inputs, comp, seen).demoted(
@@ -279,7 +279,7 @@ class FlowTracer:
         if comp.kind == "derived":
             return self._from_expression(comp, column, f"derived column '{name}' in '{comp.name}'", seen)
         if comp.kind == "union":
-            refs = [l for _r, _n, l, facts in comp.input_columns() if facts.feeds == lid]
+            refs = [read for _r, _n, read, facts in comp.input_columns() if facts.feeds == lid]  # lid: the output column being traced
             if not refs:
                 return Trace(notes=[f"union '{comp.name}' maps no input to this column"])
             return self._combine(refs, comp, seen, via=False)
@@ -311,7 +311,7 @@ class FlowTracer:
         names = named_columns(text)
         if not names:
             return Trace(via=[comp.name], values=[(_one_line(text), bool(SSIS_LITERAL.match(text)))])
-        by_name = {n: l for _r, n, l, _p in comp.in_lineage}
+        by_name = {n: read for _r, n, read, _p in comp.in_lineage}
         out = self._combine([by_name[n] for n in names if n in by_name], comp, seen).demoted(
             f"{label} names {', '.join(names)} without column ids; {VERIFY}")
         missing = [n for n in names if n not in by_name]
@@ -342,7 +342,7 @@ class FlowTracer:
         if facts.reference_column:
             return self._from_lookup(comp, facts.reference_column, catalog_of(self.pkg.connections.get(comp.connection)))
         # a script or custom component that may write the column: it can only use the columns it reads
-        return self._combine([l for _r, _n, l, _p in comp.in_lineage], comp, seen).demoted(
+        return self._combine([read for _r, _n, read, _p in comp.in_lineage], comp, seen).demoted(
             f"'{name}' can be changed by {OPAQUE[comp.kind]} '{comp.name}', which reads these columns; {VERIFY}")
 
     def _from_source(self, comp, external, cat):
@@ -402,8 +402,8 @@ class FlowTracer:
         """One row per mapped column of a destination component."""
         target = dest_table(self.pkg, dest) if dest.kind == "destination" else f"files.export.{sqlx.snake(dest.connection or dest.name)}"
         target = target or "(the destination names no table)"
-        where = dict(package=self.pkg.name, task=self.task.name, component=dest.name, target=target,
-                     remark=f"target {dest.dynamic}" if dest.dynamic else "")
+        where = {"package": self.pkg.name, "task": self.task.name, "component": dest.name, "target": target,
+                 "remark": f"target {dest.dynamic}" if dest.dynamic else ""}
         if not dest.in_lineage:  # the package records no column mapping for this destination: say so, do not skip it
             return [_row(column="*", found=Trace(notes=[f"destination '{dest.name}' records no column mapping"]), **where)]
         # An input column that is mapped to no table column is not written. Without any mapping
@@ -461,7 +461,7 @@ def _select_rows(pkg, task, cat, table, select, names, what):
     # Give every position a name of its own that is no column's name, so that it can be traced
     # without its alias being mistaken for a column.
     positions = [f"position_{i + 1}_of_the_select_list" for i in range(len(names))]
-    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions)])
+    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions, strict=True)])
     return [_row(pkg.name, task.name, table, name, tree_column_trace(select, positions[i], cat, what), plain=plain[i])
             for i, name in enumerate(names)]
 
@@ -475,7 +475,7 @@ def _insert_select_rows(pkg, task, cat, table, ast):
     first = select if isinstance(select, exp.Select) else select.find(exp.Select)
     called = [e.alias_or_name for e in first.expressions] if first is not None else []
     rows = _select_rows(pkg, task, cat, table, select, [f"(column {i + 1})" for i in range(len(called))], "INSERT ... SELECT")
-    for row, name in zip(rows, called):
+    for row, name in zip(rows, called, strict=False):  # one untraced row when the select list could not be read
         said = "the INSERT names no columns and fills the table by position" + (f"; the query calls this value {name}" if name else "")
         row["note"] = "; ".join(x for x in (row["note"], said) if x)
         if row["kind"] == "renamed":  # whether the name changes cannot be said: the value is taken as it is
@@ -589,7 +589,7 @@ def _merge_rows(pkg, task, cat, table, ast):
             cols = then.this.expressions if then.this is not None else []
             values = then.expression.expressions if then.expression is not None else []
             if cols and len(cols) == len(values):
-                assignments += [(c.name, v) for c, v in zip(cols, values)]
+                assignments += [(c.name, v) for c, v in zip(cols, values, strict=False)]
             else:  # nothing is skipped: say that the inserted columns cannot be named
                 rows += _untraced(pkg, task, table, "MERGE inserts a row without a column list that lines up with its values")
     if not assignments and not rows:
@@ -623,7 +623,7 @@ def _command_rows(tracer, comp):
     command = PARAMETER_MARK.sub(lambda m: f"@parameter_{next(marks)}" if m.group() == "?" else m.group(), comp.query)
     try:
         statements = [s for s in sqlglot.parse(command, read="tsql") if s is not None]
-    except Exception:
+    except sqlx.SQL_ERRORS:
         return None
     if len(statements) != 1:
         return None
@@ -638,7 +638,7 @@ def _command_rows(tracer, comp):
         values = ast.expression.expressions[0].expressions
         if len(values) != len(ast.this.expressions):
             return None
-        assignments = [(c.name, v) for c, v in zip(ast.this.expressions, values)]
+        assignments = [(c.name, v) for c, v in zip(ast.this.expressions, values, strict=False)]
     else:
         return None
     if not isinstance(target, exp.Table) or not target.name or not assignments:

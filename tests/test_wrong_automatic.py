@@ -4,15 +4,23 @@ Each test builds the smallest data flow that shows the case, and where rows deci
 generated SQL in DuckDB.
 """
 import pytest
+from test_outputs import flow_component, rows_of
 
 from modernizer import collineage
 from modernizer.assess import assess
 from modernizer.dbtgen import Generator
-from modernizer.dtsx import Aggregation, Component, Connection, DataFlow, Output, Package, Task, parse_folder
+from modernizer.dtsx import (
+    Aggregation,
+    Component,
+    Connection,
+    DataFlow,
+    Output,
+    Package,
+    Task,
+    parse_folder,
+)
 
-from test_outputs import flow_component, generated, rows_of
-
-SOURCE = dict(outs=[("k", {}), ("v", {})])
+SOURCE = {"outs": [("k", {}), ("v", {})]}
 
 
 def model_of(gen, table):

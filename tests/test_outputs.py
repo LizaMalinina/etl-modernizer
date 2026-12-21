@@ -5,15 +5,23 @@ from pathlib import Path
 import pytest
 
 from modernizer import crypto
-from modernizer.assess import assess, lineage_svg
+from modernizer.assess import assess
 from modernizer.cli import main
 from modernizer.dbtgen import Generator
-from modernizer.dtsx import Component, Connection, DataFlow, Output, Package, Task, parse_folder
-from modernizer.report import render
+from modernizer.dtsx import (
+    Component,
+    Connection,
+    DataFlow,
+    Output,
+    Package,
+    Task,
+    parse_folder,
+)
+from modernizer.report import lineage_svg, render
 
 SAMPLES = Path(__file__).resolve().parents[1] / "samples" / "ssis"
 MODES = ("auto", "review", "manual", "ingest", "orchestration", "dropped")
-FLAT = {"hours_per_point": {m: 1.0 for m in MODES}, "hours_per_package_fixed": 0, "project_overhead_pct": 0, "range_pct": 50,
+FLAT = {"hours_per_point": dict.fromkeys(MODES, 1.0), "hours_per_package_fixed": 0, "project_overhead_pct": 0, "range_pct": 50,
         "manual_baseline_hours_per_point": 2.0, "hours_per_day": 8}
 
 
@@ -105,11 +113,10 @@ def test_key_exchange_group_decides_the_exposure(monkeypatch, group, exposure):
     """The live scan asks the openssl program for the group; here the answer is given, so the rule itself is tested."""
     import socket
     import ssl
+    import tempfile
     import threading
 
     from test_modernizer import _self_signed
-
-    import tempfile
     cert, key = _self_signed(Path(tempfile.mkdtemp()))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
@@ -123,8 +130,8 @@ def test_key_exchange_group_decides_the_exposure(monkeypatch, group, exposure):
                 connection, _address = server.accept()
                 with context.wrap_socket(connection, server_side=True) as tls:
                     tls.recv(1)
-            except Exception:
-                pass
+            except OSError:  # the client closes the connection as soon as the handshake is done
+                continue
     threading.Thread(target=serve, daemon=True).start()
     for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)

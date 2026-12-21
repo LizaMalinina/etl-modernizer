@@ -6,6 +6,7 @@ assessment can score it as manual work. Nothing is dropped silently.
 """
 from __future__ import annotations
 
+import contextlib
 import re
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
@@ -311,7 +312,7 @@ class Component:
             ordered = sorted((facts.sort_position, name) for _ref, name, _lid, facts in columns if facts.input == side and facts.sort_position)[:count]
             return [name for _position, name in ordered] if [position for position, _name in ordered] == list(range(1, count + 1)) else []
 
-        keys = tuple(zip(key_of(left), key_of(right))) if left and right and count else ()
+        keys = tuple(zip(key_of(left), key_of(right), strict=False)) if left and right and count else ()  # no pairs when one side is not stated
         side_of = {ref: ("left" if facts.input == left else "right", name) for ref, name, _lid, facts in columns if facts.input in (left, right)}
         made = [(name, *side_of.get((column_facts(p).links or ("",))[0], ("", ""))) for o in self.outputs for name, _dt, p in o.columns]
         stated = bool(made) and left != "" and right != "" and all(side for _name, side, _source in made)
@@ -675,10 +676,8 @@ def _read_xml(path):
     checker = expat.ParserCreate()
     checker.StartDoctypeDeclHandler = refuse
     checker.EntityDeclHandler = refuse
-    try:
+    with contextlib.suppress(expat.ExpatError):  # not well formed: the parse below reports that
         checker.Parse(data, True)
-    except expat.ExpatError:
-        pass  # not well formed: the parse below reports that
     return ET.fromstring(data)
 
 

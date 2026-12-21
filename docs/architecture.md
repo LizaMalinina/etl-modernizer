@@ -8,12 +8,14 @@ output sides.
 | Input adapter | Reads SSIS `.dtsx` and `.conmgr` files into plain dataclasses (`Package`, `Task`, `DataFlow`, `Component`) | `dtsx.py` |
 | Input adapter | Reads stored procedure source into inventories | `procs.py` |
 | Core | Scores every item, derives lineage, dependencies and migration waves | `assess.py` |
+| Core | Runs each package on its own first, so that one failure stays that package's | `estate.py` |
+| Core | Keeps text from a package from being read as Jinja, SQL or a formula in a generated file | `safetext.py` |
 | Core | Turns a data flow into ordered relational steps, one handler per kind of component; translates T-SQL and SSIS expressions | `dbtgen.py` (`Flow`), `sqlx.py`, `ssisexpr.py` |
 | Output adapter | Renders the dbt project as text and writes it | `dbtgen.py` (`render`, `write`) |
 | Output adapter | Writes reconciliation queries and the runbook | `reconcile.py` |
 | Output adapter | Creates stand-in source tables | `standin.py` |
 | Core | Follows lineage ids from destination columns to source columns | `collineage.py` |
-| Output adapter | Writes the HTML report and the crypto inventory | `report.py`, `crypto.py` |
+| Output adapter | Writes the HTML report with its lineage picture, the Mermaid file and the crypto inventory | `report.py`, `crypto.py` |
 | Driver | Command line | `cli.py` |
 
 A second input format (Azure Data Factory, Informatica) needs a new input
@@ -40,6 +42,14 @@ adapter that fills the same dataclasses. The limits of that claim are below.
 - Component kinds (`lookup`, `merge_join`, `scd`) are SSIS's vocabulary. Another
   tool's transformations have to be mapped onto them or added as new kinds
   with their own handler in `Flow`.
+- The generator imports two output adapters: `dbtgen.py` uses the type
+  inference in `reconcile.py` and the column inventory in `standin.py`. Both
+  belong in a core module of their own. There are also three tables of SSIS
+  type codes (`dbtgen.DTYPES`, `standin.DUCKDB_TYPES`, the classes in
+  `reconcile.py`); a test checks that they know the same codes.
+- The parser-boundary test is a list of forbidden names, not a proof: a
+  property name it does not list would pass.
+- Type hints are sparse and no type checker runs.
 - Table ids are passed around as strings (they are dictionary keys and report
   text); `sqlx.TableId` is the one place they are split and built.
 - `assess` is about 160 lines in one function.
@@ -56,8 +66,12 @@ adapter that fills the same dataclasses. The limits of that claim are below.
 
 ## What already follows the pattern
 
-- Type names and identifiers are rendered for the target in two helpers
-  (`sqlx.render_type`, `sqlx.is_plain_identifier`), not at each call site.
-- Dialect rewrites for T-SQL sit in one function (`sqlx._for_tsql`).
+- Type names and identifiers are rendered for the target in two helpers:
+  `sqlx.render_type`, and `sqlx.is_plain_identifier` with the reserved words
+  of each target.
+- What only T-SQL needs sits in three places: `ssisexpr._for_tsql` rewrites
+  expressions, `sqlx.render_type` gives a bare text type a length, and
+  `sqlx.to_dbt_sql` decides how `+` between columns is treated.
+- Text from a package reaches a generated file only through `safetext.py`.
 - Reconciliation and stand-in tables work from the generator's result and the
   parser's facts; they do not read packages themselves.

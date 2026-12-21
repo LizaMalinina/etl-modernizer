@@ -2,11 +2,31 @@
 name = "etl-modernizer"
 version = "0.1.0"
 description = "Assess an SSIS estate, draft its dbt replacement, and inventory the data platform's cryptographic dependencies."
-requires-python = ">=3.10"
-dependencies = ["sqlglot>=25", "pyyaml", "jinja2", "cryptography>=42"]
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Jelizaveta Malinina"}]
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+]
+# The lower bounds are the versions the tests run on (see constraints.txt); nothing older was tried.
+# The SQL library is capped at its major version: the generated SQL is its output, and it changes between majors.
+dependencies = ["sqlglot>=30.41,<31", "pyyaml>=6.0", "jinja2>=3.1", "cryptography>=42"]
 
 [project.optional-dependencies]
-demo = ["dbt-core", "dbt-duckdb", "duckdb", "pytest"]
+# demo: build the generated project with dbt on DuckDB. dev: also run the tests and the linter.
+demo = ["dbt-core>=1.12,<2", "dbt-duckdb>=1.12,<2", "duckdb>=2.0,<3"]
+dev = ["etl-modernizer[demo]", "pytest>=9", "ruff>=0.17"]
+
+[project.urls]
+Repository = "https://github.com/LizaMalinina/etl-modernizer"
+Issues = "https://github.com/LizaMalinina/etl-modernizer/issues"
 
 [project.scripts]
 modernizer = "modernizer.cli:main"
@@ -23,3 +43,22 @@ modernizer = ["*.md"]
 
 [tool.pytest.ini_options]
 markers = ["slow: builds dbt projects (about half a minute); deselect with -m \"not slow\""]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+# Errors, unused code, import order, likely bugs, blind excepts, needless complexity.
+select = ["E", "F", "W", "I", "B", "BLE", "C4", "SIM", "RUF", "PLW1510", "S110", "S112"]
+ignore = [
+    "E501",    # line length is not enforced: rule tables and SQL templates are kept on one line each
+    "E731",    # a one-line lambda next to its only use is clearer than a def
+    "SIM108",  # an if/else block is kept where the branches carry comments
+    "RUF001", "RUF002", "RUF003",  # test data holds Estonian and Cyrillic names on purpose
+    "RUF005",  # list concatenation is kept where it reads as "these, then those"
+    "SIM905",  # the lists of reserved words are kept as the text they were copied from
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The measuring tools catch everything on purpose: a crash of the tool under test is the result they record.
+"tools/*" = ["BLE001"]

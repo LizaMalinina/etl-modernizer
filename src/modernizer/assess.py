@@ -214,7 +214,7 @@ def model_name(table, taken):
     int_* model: staging in dbt is reserved for one thin model per source table,
     which the generator writes separately.
     """
-    cat, schema, name = sqlx.TableId.parse(table)
+    cat, _schema, name = sqlx.TableId.parse(table)
     n = sqlx.snake(name)
     n = re.sub(r"^fact_", "fct_", n)
     if n.startswith(("dim_", "fct_")):
@@ -271,9 +271,8 @@ def assess(packages: list[Package], effort=None, procedures=None):
                     if c.kind == "file_destination" and not is_reject_path(df, c):
                         key = "file_export"
                     extra = [f"runs in the {t.event} event handler"] if t.event else []
-                    if c.kind == "script_component":
-                        if c.script_lines:
-                            extra.append(f"{c.script_lines} lines of code")
+                    if c.kind == "script_component" and c.script_lines:
+                        extra.append(f"{c.script_lines} lines of code")
                     if c.kind in ("unknown", "custom_component"):
                         extra.append(c.user_type or c.class_id)
                     if c.dynamic:
@@ -369,9 +368,9 @@ def assess(packages: list[Package], effort=None, procedures=None):
         if not wave:
             # Packages that depend on each other cannot be ordered: they move together. Packages that
             # only read from the cycle follow in a later wave.
-            def reaches(start, goal, seen):
-                return any(n == goal or (n not in seen and not seen.add(n) and reaches(n, goal, seen)) for n in deps[start] if n in remaining)
-            wave = [n for n in remaining if reaches(n, n, set())] or list(remaining)
+            def reaches(start, goal, seen, among):
+                return any(n == goal or (n not in seen and not seen.add(n) and reaches(n, goal, seen, among)) for n in deps[start] if n in among)
+            wave = [n for n in remaining if reaches(n, n, set(), frozenset(remaining))] or list(remaining)
             cycles.append(sorted(wave))
         waves.append(sorted(wave))
         placed |= set(wave)
@@ -420,87 +419,3 @@ def assess(packages: list[Package], effort=None, procedures=None):
     hotspots = sorted([i for i in items if i["mode"] == "manual"], key=lambda i: -i["points"])
     return {"items": items, "writers": writers, "edges": edges, "waves": waves, "cycles": cycles, "orchestrators": orchestrators,
             "packages": per_pkg, "totals": totals, "hotspots": hotspots, "effort": effort}
-
-
-def mermaid(edges):
-    def nid(t):
-        return re.sub(r"[^A-Za-z0-9]", "_", t)
-
-    def label(t):
-        table = sqlx.TableId.parse(t)
-        return f"{table.catalog}<br/>{table.in_catalog}"
-    cats = defaultdict(set)
-    for e in edges:
-        for t in (e["src"], e["dst"]):
-            cats[sqlx.TableId.parse(t).catalog].add(t)
-    out = ["flowchart LR"]
-    for cat, ts in sorted(cats.items()):
-        out.append(f"  subgraph {nid(cat)}[{cat}]")
-        out += [f'    {nid(t)}["{sqlx.TableId.parse(t).in_catalog}"]' for t in sorted(ts)]
-        out.append("  end")
-    seen = set()
-    for e in edges:
-        k = (e["src"], e["dst"])
-        if k not in seen:
-            seen.add(k)
-            out.append(f"  {nid(e['src'])} --> {nid(e['dst'])}")
-    return "\n".join(out)
-
-
-PALETTE = ["#0b5cad", "#1f8a5b", "#8a5cd6", "#c98a12", "#5b6b7a", "#c2413b"]
-
-
-def lineage_svg(edges):
-    """Layered left-to-right lineage as inline SVG (no external libraries, works offline)."""
-    from html import escape
-    pairs = sorted({(e["src"], e["dst"]) for e in edges if e["src"] != e["dst"]})
-    nodes = sorted({n for p in pairs for n in p})
-    if not nodes:
-        return "<p>No table lineage found.</p>"
-    ins = {n: [a for a, b in pairs if b == n] for n in nodes}
-    depth = {}
-
-    def d(n, stack=()):
-        if n in depth:
-            return depth[n]
-        if n in stack:
-            return 0
-        depth[n] = 1 + max((d(a, stack + (n,)) for a in ins[n]), default=-1)
-        return depth[n]
-    for n in nodes:
-        d(n)
-    cats = sorted({sqlx.TableId.parse(n).catalog for n in nodes})
-    colour = {c: PALETTE[i % len(PALETTE)] for i, c in enumerate(cats)}
-    cols = {}
-    for n in nodes:
-        cols.setdefault(depth[n], []).append(n)
-    w, h, gx, gy, top = 200, 40, 90, 12, 34
-    pos = {}
-    order = {}
-    for k in sorted(cols):
-        # order by average position of parents to reduce crossings
-        cols[k].sort(key=lambda n: (sum(order.get(a, 0) for a in ins[n]) / len(ins[n]) if ins[n] else 0, n))
-        for i, n in enumerate(cols[k]):
-            order[n] = i
-            pos[n] = (k * (w + gx) + 4, top + i * (h + gy))
-    width = (max(cols) + 1) * (w + gx) - gx + 8
-    height = top + max(len(v) for v in cols.values()) * (h + gy) + 6
-    out = [f'<svg viewBox="0 0 {width} {height}" width="100%" style="max-width:{width}px;min-width:{min(width, 760)}px" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Table lineage">']
-    lx = 4
-    for c in cats:
-        out.append(f'<rect x="{lx}" y="6" width="11" height="11" rx="2" fill="{colour[c]}"/><text x="{lx + 16}" y="16" font-size="12" fill="#5b6b7a">{escape(c)}</text>')
-        lx += 30 + 7 * len(c)
-    for a, b in pairs:
-        x1, y1 = pos[a][0] + w, pos[a][1] + h / 2
-        x2, y2 = pos[b][0], pos[b][1] + h / 2
-        m = (x1 + x2) / 2
-        out.append(f'<path d="M{x1},{y1} C{m},{y1} {m},{y2} {x2},{y2}" fill="none" stroke="#9aa8b6" stroke-width="1.3"/>')
-    for n in nodes:
-        x, y = pos[n]
-        cat, rest = sqlx.TableId.parse(n).catalog, sqlx.TableId.parse(n).in_catalog
-        out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="#fff" stroke="{colour[cat]}" stroke-width="1.5"/>'
-                   f'<rect x="{x}" y="{y}" width="5" height="{h}" rx="2" fill="{colour[cat]}"/>'
-                   f'<text x="{x + 14}" y="{y + 17}" font-size="12.5" font-weight="600" fill="#14202b">{escape(rest)}</text>'
-                   f'<text x="{x + 14}" y="{y + 32}" font-size="10.5" fill="#5b6b7a">{escape(cat)}</text>')
-    out.append("</svg>")
-    return "".join(out)

@@ -12,7 +12,7 @@ import yaml
 from sqlglot import exp
 
 from . import reconcile, safetext, sqlx, ssisexpr, standin
-from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
+from .assess import WEIGHTS, catalog_of, comp_tables, component_key, is_reject_path
 
 AGG = {"count": "count({c})", "count all": "count(*)", "count distinct": "count(distinct {c})", "sum": "sum({c})", "avg": "avg({c})",
        "min": "min({c})", "max": "max({c})"}  # dtsx.Aggregation.function -> SQL
@@ -374,7 +374,7 @@ class Flow:
         c = s.c
         out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
         branches, mapped_all = [], bool(out_cols)
-        for (a, o), u in zip(self.df.upstream(s.ref), s.ups):
+        for (a, o), u in zip(self.df.upstream(s.ref), s.ups, strict=True):
             mapping = c.union_mapping(self.df.edge_inputs.get((a, o, s.ref)))
             if out_cols and mapping:
                 sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
@@ -388,7 +388,7 @@ class Flow:
     def merge_join(self, s):
         c, ups, prev = s.c, s.ups, s.prev
         join = c.merge_join
-        arrives = {self.df.edge_inputs.get((a, o, s.ref)): u for (a, o), u in zip(self.df.upstream(s.ref), ups)}
+        arrives = {self.df.edge_inputs.get((a, o, s.ref)): u for (a, o), u in zip(self.df.upstream(s.ref), ups, strict=True)}
         sided = len(ups) == 2 and bool(join.left) and join.left in arrives and join.right in arrives
         # the left input is the one a left join keeps; without the input names the order of the paths is all there is
         left, right = (arrives[join.left], arrives[join.right]) if sided else (prev, ups[1] if len(ups) > 1 else prev)
@@ -511,10 +511,9 @@ class Generator:
             for pkg in self.pk.values():
                 for t in pkg.running_tasks:
                     for c in (t.dataflow.components.values() if t.dataflow else []):
-                        if c.kind == "destination" and c.col_map:
-                            if c.table_name:
-                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(c.table_name)).lower()
-                                known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
+                        if c.kind == "destination" and c.col_map and c.table_name:
+                            tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(c.table_name)).lower()
+                            known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
             # A DDL script that names no catalog describes the table of that schema and name in every catalog
             # the estate uses; one that names it describes that table only.
             estate = {t.lower() for e in self.result["edges"] for t in (e["src"], e["dst"])} | {w.table.lower() for w in self.result["writers"]} | set(known)
@@ -548,7 +547,7 @@ class Generator:
                 w = self.by_table.get(sqlx.table_id(cat, tname))
                 if w is not None and w.model != me:
                     self.required[w.model] |= cols
-        except Exception:
+        except sqlx.SQL_ERRORS:
             tree = sql
         out, n, params = sqlx.to_dbt_sql(tree, lambda t: self.resolve(sqlx.table_id(cat, t), me), self.dialect, param_prefix=me)
         notes += n
@@ -698,7 +697,7 @@ class Generator:
             tcols = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else []
             first = sel if isinstance(sel, exp.Select) else sel.find(exp.Select)
             if tcols and len(tcols) == len(first.expressions):
-                first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols)])
+                first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols, strict=True)])
             elif not tcols:
                 notes.append("the INSERT names no columns and fills the table by position: the model has the query's column names; "
                              "check them against the table")
@@ -785,13 +784,13 @@ class Generator:
             if made and all(isinstance(value, exp.Column) and value.table == source and value.name.lower() in made for value in values):
                 # every inserted value is a column of the USING query as it is: the model is that query under the target's names
                 sel = inner.copy()
-                sel.set("expressions", [exp.alias_(made[value.name.lower()].unalias().copy(), column) for value, column in zip(values, columns)])
+                sel.set("expressions", [exp.alias_(made[value.name.lower()].unalias().copy(), column) for value, column in zip(values, columns, strict=True)])
             else:
                 source_table = using.copy()
                 if not source_table.alias:
                     source_table.set("alias", exp.TableAlias(this=exp.to_identifier(source)))
-                sel = exp.select(*[exp.alias_(value.copy(), column) for value, column in zip(values, columns)]).from_(source_table)
-            inserted = {column.lower(): value.sql("tsql") for column, value in zip(columns, values)}
+                sel = exp.select(*[exp.alias_(value.copy(), column) for value, column in zip(values, columns, strict=True)]).from_(source_table)
+            inserted = {column.lower(): value.sql("tsql") for column, value in zip(columns, values, strict=True)}
         else:
             sel = using.this.copy() if isinstance(using, exp.Subquery) else exp.select("*").from_(using.copy())
             inserted = None

@@ -2,14 +2,19 @@
 from pathlib import Path
 
 import pytest
+from test_outputs import flow_component
 
 from modernizer import estate, report
 from modernizer.assess import assess
 from modernizer.cli import main
 from modernizer.dbtgen import Generator
-from modernizer.dtsx import Component, Connection, DataFlow, Output, Package, Task, parse_folder
-
-from test_outputs import flow_component
+from modernizer.dtsx import (
+    Connection,
+    DataFlow,
+    Package,
+    Task,
+    parse_folder,
+)
 
 SAMPLES = Path(__file__).resolve().parents[1] / "samples" / "ssis"
 DTS = 'xmlns:DTS="www.microsoft.com/SqlServer/Dts"'

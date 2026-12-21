@@ -44,7 +44,7 @@ def _from_query(cols, cat, sql, typed=None):
     typed = {k.lower(): v for k, v in (typed or {}).items()}
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
-    except Exception:
+    except sqlx.SQL_ERRORS:
         return
     by_table = sqlx.columns_by_table(tree)
     star = any(isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for s in tree.find_all(exp.Select) for e in s.expressions)

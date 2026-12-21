@@ -12,10 +12,10 @@ from pathlib import Path
 import yaml
 
 from . import collineage, crypto, estate, procs, reconcile
-from .assess import DEFAULT_EFFORT, assess, mermaid
+from .assess import DEFAULT_EFFORT, assess
 from .dbtgen import Generator
 from .dtsx import parse_folder
-from .report import render
+from .report import mermaid, render
 
 TARGETS = ["fabric", "tsql", "snowflake", "databricks", "bigquery", "postgres", "duckdb"]
 # Exit codes: 0 done; 1 the answer is "no" (reconcile-diff found differences); 2 the command could not be run as given.

@@ -1,0 +1,12 @@
+# The versions the tests and the demo were last run with (Python 3.11 to 3.13).
+# Use them to reproduce a result exactly:  pip install -e ".[dev]" -c constraints.txt
+# "Same input, same output" holds for one version of the SQL library; a new version can change the generated SQL.
+sqlglot==30.41.0
+PyYAML==6.0.5
+Jinja2==3.1.6
+cryptography==51.0.1
+dbt-core==1.12.8
+dbt-duckdb==1.12.0
+duckdb==2.0.1
+pytest==9.2.0
+ruff==0.17.8
