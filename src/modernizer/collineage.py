@@ -34,7 +34,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.lineage import lineage
 
-from . import sqlx
+from . import safetext, sqlx
 from .assess import catalog_of, comp_tables, dest_table, upstream_components
 
 REF = re.compile(r"#\{([^}]+)\}")
@@ -56,10 +56,12 @@ class Trace:
     hints: list = field(default_factory=list)  # why something is only possible
     notes: list = field(default_factory=list)  # why something is unknown
     values: list = field(default_factory=list)  # (text, is a literal): expressions that read no column
+    computed: bool = False  # somewhere on the way the value is the result of an expression, not a column taken as it is
 
     def add(self, other):
         self.sources |= other.sources
         self.possible |= other.possible
+        self.computed = self.computed or other.computed
         for name in ("via", "hints", "notes", "values"):
             mine = getattr(self, name)
             mine += [x for x in getattr(other, name) if x not in mine]
@@ -68,7 +70,7 @@ class Trace:
     def demoted(self, hint):
         """The same columns, but only as candidates: something in between may not use all of them."""
         return Trace(possible=self.sources | self.possible, via=list(self.via), hints=[hint] + [h for h in self.hints if h != hint],
-                     notes=list(self.notes))
+                     notes=list(self.notes), computed=self.computed)
 
 
 def _unescape(text):
@@ -168,7 +170,7 @@ def tree_column_trace(tree, column, catalog, what):
 
     try:
         root = lineage(column, tree.copy(), schema=None, dialect="tsql")
-    except Exception:
+    except sqlx.SQL_ERRORS:
         root = None
     if root is None:
         # the column is not in the select list: it can only come through a star
@@ -181,6 +183,11 @@ def tree_column_trace(tree, column, catalog, what):
         unqualified(column)
         return out
     leaves = [step for step in root.walk() if not step.downstream]
+    for step in root.walk():
+        # A CTE or subquery on the way can compute the value (a sum, a cast) although the outer query only passes it on.
+        made = step.expression.unalias() if isinstance(step.expression, exp.Alias) else step.expression
+        if step.downstream and step is not root and not isinstance(made, exp.Column):
+            out.computed = True
     if direct is None and any(isinstance(step.source, exp.Placeholder) for step in leaves):
         # an unqualified column in a query with derived tables: the parser cannot place it, so nothing here is certain
         return Trace(notes=[f"{what}: column {column} is not qualified with a table and the query reads derived tables"])
@@ -209,7 +216,7 @@ def tree_column_trace(tree, column, catalog, what):
 def query_column_trace(sql, column, catalog, what="query"):
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
-    except Exception:
+    except sqlx.SQL_ERRORS:
         return Trace(notes=[f"{what}: could not be parsed"])
     return tree_column_trace(tree, column, catalog, what)
 
@@ -260,7 +267,7 @@ class FlowTracer:
         if comp.kind in OPAQUE and not column.links:
             # The component computes this column in code the package does not expose. It can only use
             # the columns it reads, so those are the candidates.
-            inputs = [l for _r, _n, l, _p in comp.in_lineage]
+            inputs = [read for _r, _n, read, _p in comp.in_lineage]
             if not inputs:
                 return Trace(via=[comp.name], notes=[f"computed by {OPAQUE[comp.kind]} '{comp.name}', which reads no input columns"])
             out = self._combine(inputs, comp, seen).demoted(
@@ -272,7 +279,7 @@ class FlowTracer:
         if comp.kind == "derived":
             return self._from_expression(comp, column, f"derived column '{name}' in '{comp.name}'", seen)
         if comp.kind == "union":
-            refs = [l for _r, _n, l, facts in comp.input_columns() if facts.feeds == lid]
+            refs = [read for _r, _n, read, facts in comp.input_columns() if facts.feeds == lid]  # lid: the output column being traced
             if not refs:
                 return Trace(notes=[f"union '{comp.name}' maps no input to this column"])
             return self._combine(refs, comp, seen, via=False)
@@ -304,7 +311,7 @@ class FlowTracer:
         names = named_columns(text)
         if not names:
             return Trace(via=[comp.name], values=[(_one_line(text), bool(SSIS_LITERAL.match(text)))])
-        by_name = {n: l for _r, n, l, _p in comp.in_lineage}
+        by_name = {n: read for _r, n, read, _p in comp.in_lineage}
         out = self._combine([by_name[n] for n in names if n in by_name], comp, seen).demoted(
             f"{label} names {', '.join(names)} without column ids; {VERIFY}")
         missing = [n for n in names if n not in by_name]
@@ -335,7 +342,7 @@ class FlowTracer:
         if facts.reference_column:
             return self._from_lookup(comp, facts.reference_column, catalog_of(self.pkg.connections.get(comp.connection)))
         # a script or custom component that may write the column: it can only use the columns it reads
-        return self._combine([l for _r, _n, l, _p in comp.in_lineage], comp, seen).demoted(
+        return self._combine([read for _r, _n, read, _p in comp.in_lineage], comp, seen).demoted(
             f"'{name}' can be changed by {OPAQUE[comp.kind]} '{comp.name}', which reads these columns; {VERIFY}")
 
     def _from_source(self, comp, external, cat):
@@ -375,7 +382,7 @@ class FlowTracer:
     def _from_cache(self, comp, ref_column):
         """A lookup on a cache connection reads what a Cache Transform on the same connection wrote."""
         fills = []
-        for task in self.pkg.tasks:
+        for task in self.pkg.running_tasks:
             for c in (task.dataflow.components.values() if task.dataflow else []):
                 if c.kind == "cache_transform" and c.connection == comp.connection:
                     for _r, name, lid, facts in c.input_columns():
@@ -394,8 +401,9 @@ class FlowTracer:
     def destination_columns(self, dest):
         """One row per mapped column of a destination component."""
         target = dest_table(self.pkg, dest) if dest.kind == "destination" else f"files.export.{sqlx.snake(dest.connection or dest.name)}"
-        where = dict(package=self.pkg.name, task=self.task.name, component=dest.name, target=target,
-                     remark=f"target {dest.dynamic}" if dest.dynamic else "")
+        target = target or "(the destination names no table)"
+        where = {"package": self.pkg.name, "task": self.task.name, "component": dest.name, "target": target,
+                 "remark": f"target {dest.dynamic}" if dest.dynamic else ""}
         if not dest.in_lineage:  # the package records no column mapping for this destination: say so, do not skip it
             return [_row(column="*", found=Trace(notes=[f"destination '{dest.name}' records no column mapping"]), **where)]
         # An input column that is mapped to no table column is not written. Without any mapping
@@ -421,7 +429,7 @@ def _row(package, task, target, column, found, plain=True, component="", remark=
         kind = "constant" if all(literal for _text, literal in found.values) else "generated"
     elif not real:
         kind = "procedure"  # ends at the result of a stored procedure or function, which the package does not open
-    elif found.via or len(found.sources) > 1 or not plain:
+    elif found.via or len(found.sources) > 1 or not plain or found.computed:
         kind = "derived"
     else:
         kind = "copied" if real[0].rsplit(".", 1)[-1].lower() == column.lower() else "renamed"
@@ -453,15 +461,26 @@ def _select_rows(pkg, task, cat, table, select, names, what):
     # Give every position a name of its own that is no column's name, so that it can be traced
     # without its alias being mistaken for a column.
     positions = [f"position_{i + 1}_of_the_select_list" for i in range(len(names))]
-    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions)])
+    first.set("expressions", [exp.alias_(e.unalias(), p) for e, p in zip(first.expressions, positions, strict=True)])
     return [_row(pkg.name, task.name, table, name, tree_column_trace(select, positions[i], cat, what), plain=plain[i])
             for i, name in enumerate(names)]
 
 
 def _insert_select_rows(pkg, task, cat, table, ast):
     select = _with_ctes(ast.expression, ast)
-    names = [c.name for c in ast.this.expressions] if isinstance(ast.this, exp.Schema) else (sqlx.select_columns(select) or [])
-    return _select_rows(pkg, task, cat, table, select, names, "INSERT ... SELECT")
+    if isinstance(ast.this, exp.Schema):
+        return _select_rows(pkg, task, cat, table, select, [c.name for c in ast.this.expressions], "INSERT ... SELECT")
+    # Without a column list the insert fills the table by position. The names in the select are the
+    # query's, not the table's, and the table's column names are not in the package.
+    first = select if isinstance(select, exp.Select) else select.find(exp.Select)
+    called = [e.alias_or_name for e in first.expressions] if first is not None else []
+    rows = _select_rows(pkg, task, cat, table, select, [f"(column {i + 1})" for i in range(len(called))], "INSERT ... SELECT")
+    for row, name in zip(rows, called, strict=False):  # one untraced row when the select list could not be read
+        said = "the INSERT names no columns and fills the table by position" + (f"; the query calls this value {name}" if name else "")
+        row["note"] = "; ".join(x for x in (row["note"], said) if x)
+        if row["kind"] == "renamed":  # whether the name changes cannot be said: the value is taken as it is
+            row["kind"] = "copied"
+    return rows
 
 
 def _select_into_rows(pkg, task, cat, table, ast):
@@ -570,7 +589,7 @@ def _merge_rows(pkg, task, cat, table, ast):
             cols = then.this.expressions if then.this is not None else []
             values = then.expression.expressions if then.expression is not None else []
             if cols and len(cols) == len(values):
-                assignments += [(c.name, v) for c, v in zip(cols, values)]
+                assignments += [(c.name, v) for c, v in zip(cols, values, strict=False)]
             else:  # nothing is skipped: say that the inserted columns cannot be named
                 rows += _untraced(pkg, task, table, "MERGE inserts a row without a column list that lines up with its values")
     if not assignments and not rows:
@@ -604,7 +623,7 @@ def _command_rows(tracer, comp):
     command = PARAMETER_MARK.sub(lambda m: f"@parameter_{next(marks)}" if m.group() == "?" else m.group(), comp.query)
     try:
         statements = [s for s in sqlglot.parse(command, read="tsql") if s is not None]
-    except Exception:
+    except sqlx.SQL_ERRORS:
         return None
     if len(statements) != 1:
         return None
@@ -619,7 +638,7 @@ def _command_rows(tracer, comp):
         values = ast.expression.expressions[0].expressions
         if len(values) != len(ast.this.expressions):
             return None
-        assignments = [(c.name, v) for c, v in zip(ast.this.expressions, values)]
+        assignments = [(c.name, v) for c, v in zip(ast.this.expressions, values, strict=False)]
     else:
         return None
     if not isinstance(target, exp.Table) or not target.name or not assignments:
@@ -653,7 +672,7 @@ def column_lineage(packages):
     """
     rows = []
     for pkg in packages:
-        for task in pkg.tasks:
+        for task in pkg.running_tasks:
             if task.dataflow:
                 tracer = FlowTracer(pkg, task)
                 feeds_something = {source for source, _output, _target in task.dataflow.edges}
@@ -727,5 +746,6 @@ def write_csv(rows, path):
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["package", "task", "component", "target_table", "target_column", "kind", "sources", "possible_sources", "value", "via", "note"])
         for r in rows:
-            w.writerow([r["package"], r["task"], r["component"], r["target_table"], r["target_column"], r["kind"], "; ".join(r["sources"]),
-                        "; ".join(r["possible_sources"]), r["value"], "; ".join(r["via"]), r["note"]])
+            w.writerow([safetext.csv_cell(cell) for cell in (
+                r["package"], r["task"], r["component"], r["target_table"], r["target_column"], r["kind"], "; ".join(r["sources"]),
+                "; ".join(r["possible_sources"]), r["value"], "; ".join(r["via"]), r["note"])])

@@ -1,11 +1,18 @@
-"""SQL helpers: table extraction, T-SQL transpile with dbt refs, SSIS expression translation."""
+"""SQL helpers: table ids, statement classification, identifier quoting and T-SQL transpiled with dbt refs."""
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import NamedTuple
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+
+# What the SQL library raises on a statement it cannot handle: its own errors, and the plain errors of
+# code paths that did not expect the input. Catching exactly these keeps a programming error in this
+# tool visible instead of turning it into "could not be parsed".
+SQL_ERRORS = (sqlglot.errors.SqlglotError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError)
 
 
 def snake(s):
@@ -16,19 +23,80 @@ def snake(s):
     return s or "x"
 
 
+def short_name(name, limit=100):
+    """A model or file name that fits a file system: a long one is cut and ends in a hash of the whole name, so it stays unique."""
+    if len(name) <= limit:
+        return name
+    return f"{name[:limit - 9]}_{hashlib.sha1(name.encode('utf-8')).hexdigest()[:8]}"
+
+
 RESERVED = frozenset("""all alter and as asc between by case check column constraint create current_date current_time
     current_timestamp default delete desc distinct drop else end exists foreign from full grant group having in index inner insert
     into is join key left like limit not null on or order outer primary references right select set table then to top union unique
     update user values when where with""".split())
 
+# Words a target does not accept as an unquoted column name, from each vendor's own list (read in December 2026):
+# Transact-SQL "Reserved keywords" (SQL Server, Azure Synapse, Fabric); Snowflake "Reserved & limited keywords";
+# PostgreSQL appendix C, the words marked reserved; Databricks "Reserved words" and "Special words in expressions";
+# DuckDB 2.0, duckdb_keywords() where keyword_category = 'reserved'. BigQuery's come from the SQL library.
+# A word that is missing here gives a model that does not parse; a word too many only adds quotes.
+_TSQL = frozenset("""
+        add external procedure all fetch public alter file raiserror and fillfactor read any for readtext as foreign
+        reconfigure asc freetext references authorization freetexttable replication backup from restore begin full restrict
+        between function return break goto revert browse grant revoke bulk group right by having rollback cascade holdlock
+        rowcount case identity rowguidcol check identity_insert rule checkpoint identitycol save close if schema clustered in
+        securityaudit coalesce index select collate inner semantickeyphrasetable column insert semanticsimilaritydetailstable
+        commit intersect semanticsimilaritytable compute into session_user constraint is set contains join setuser
+        containstable key shutdown continue kill some convert left statistics create like system_user cross lineno table
+        current load tablesample current_date merge textsize current_time national then current_timestamp nocheck to
+        current_user nonclustered top cursor not tran database null transaction dbcc nullif trigger deallocate of truncate
+        declare off try_convert default offsets tsequal delete on union deny open unique desc opendatasource unpivot disk
+        openquery update distinct openrowset updatetext distributed openxml use double option user drop or values dump order
+        varying else outer view end over waitfor errlvl percent when escape pivot where except plan while exec precision with
+        execute primary within group exists print writetext exit proc label""".split())
+RESERVED_BY_TARGET = {
+    "tsql": _TSQL,
+    "fabric": _TSQL,
+    "snowflake": frozenset("""
+        account all alter and any as between by case cast check column connect connection constraint create cross current
+        current_date current_time current_timestamp current_user database delete distinct drop else exists false following for
+        from full grant group gscluster having ilike in increment inner insert intersect into is issue join lateral left like
+        localtime localtimestamp minus natural not null of on or order organization qualify regexp revoke right rlike row rows
+        sample schema select set some start table tablesample then to trigger true try_cast union unique update using values
+        view when whenever where window with""".split()),
+    "postgres": frozenset("""
+        all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate collation column
+        concurrently constraint create cross current_catalog current_date current_role current_schema current_time
+        current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign freeze from
+        full grant group having ilike in initially inner intersect into is isnull join lateral leading left like limit
+        localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary references
+        returning right select session_user similar some symmetric system_user table tablesample then to trailing true union
+        unique user using variadic verbose when where window with""".split()),
+    "databricks": frozenset("""
+        anti cross except full inner intersect join lateral left mask minus natural on right semi union using null default
+        true false""".split()),
+    "duckdb": frozenset("""
+        all analyse analyze and any array as asc asymmetric both case cast check collate column constraint create default
+        deferrable desc describe distinct do else end except false fetch for foreign from group having in initially intersect
+        into lambda lateral leading limit not null offset on only or order pivot pivot_longer pivot_wider placing primary
+        qualify references returning select show some summarize symmetric table then to trailing true union unique unpivot
+        using variadic when where window with""".split()),
+    "bigquery": frozenset(word.lower() for word in Dialect.get_or_raise("bigquery").generator_class.RESERVED_KEYWORDS),
+}
+_RESERVED_ANYWHERE = frozenset().union(*RESERVED_BY_TARGET.values())
 
-def is_plain_identifier(name):
-    """True when a name can be written without quotes: letters, digits, underscore, and not a reserved word."""
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or "") or name.lower() in RESERVED:
+
+def is_plain_identifier(name, dialect=None):
+    """True when a name can be written without quotes for the target: letters, digits, underscore, and not a reserved word.
+
+    Without a target the name must be plain for every target.
+    """
+    lowered = (name or "").lower()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or "") or lowered in RESERVED or lowered in RESERVED_BY_TARGET.get(dialect, _RESERVED_ANYWHERE):
         return False
     try:
         tree = sqlglot.parse_one(f"select {name} from t")
-    except Exception:
+    except SQL_ERRORS:
         return False
     first = tree.expressions[0] if isinstance(tree, exp.Select) and tree.expressions else None
     return isinstance(first, exp.Column) and first.name.lower() == name.lower() and not first.table and tree.find(exp.From) is not None
@@ -38,7 +106,7 @@ def render_type(sql_type, dialect):
     """A generic type name ('varchar(50)', 'boolean', 'timestamp') as the target dialect writes it."""
     try:
         dt = exp.DataType.build(sql_type, dialect="postgres")
-    except Exception:
+    except SQL_ERRORS:
         return sql_type
     if dialect in ("tsql", "fabric") and dt.is_type(*exp.DataType.TEXT_TYPES) and not dt.expressions:
         return "VARCHAR(MAX)"  # a bare varchar is 30 characters in a T-SQL cast
@@ -134,7 +202,7 @@ def classify(sql):
     out = []
     try:
         stmts = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
-    except Exception:
+    except SQL_ERRORS:
         loaded = insert_exec(sql)  # the parser does not read INSERT ... EXEC
         if loaded and ";" not in sql.strip().rstrip(";"):
             return [("insert_exec", loaded[0], [], None, sql)]
@@ -148,7 +216,8 @@ def classify(sql):
             out.append(("delete", _tname(s.find(exp.Table)), [], s, s.sql("tsql")))
         elif isinstance(s, exp.Insert) and isinstance(s.expression, (exp.Select, exp.Union)):
             tgt = _tname(s.find(exp.Table))
-            src = [_tname(t) for t in s.expression.find_all(exp.Table) if t.name not in cte_names]
+            read = [s.expression] + ([s.args["with_"]] if s.args.get("with_") is not None else [])  # the select and the CTEs in front of the INSERT
+            src = [_tname(t) for part in read for t in part.find_all(exp.Table) if t.name and t.name not in cte_names and not _is_temp(t)]
             out.append(("insert_select", tgt, sorted(set(src) - {tgt}) or src, s, s.sql("tsql")))
         elif isinstance(s, exp.Merge):
             tgt = _tname(s.this.find(exp.Table) if not isinstance(s.this, exp.Table) else s.this)
@@ -176,7 +245,7 @@ def source_kind(sql):
         return "proc"  # also "SET NOCOUNT ON; EXEC dbo.p ?"
     try:
         statements = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
-    except Exception:
+    except SQL_ERRORS:
         return "unparsed"
     if len(statements) != 1:
         return "unparsed"  # a batch (DECLARE ...; SELECT ...) cannot sit inside a model as it is
@@ -189,7 +258,7 @@ def source_kind(sql):
 def source_tables(sql):
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
-    except Exception:
+    except SQL_ERRORS:
         return []
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
     return sorted({_tname(t) for t in tree.find_all(exp.Table) if t.name and t.name not in ctes and not _is_temp(t)})
@@ -260,7 +329,7 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
     notes, params = [], []
     try:
         tree = sqlglot.parse_one(select_ast_or_sql, read="tsql") if isinstance(select_ast_or_sql, str) else select_ast_or_sql.copy()
-    except Exception as e:  # keep the original, flag it
+    except SQL_ERRORS as e:  # keep the original, flag it
         return str(select_ast_or_sql), [f"could not parse SQL ({type(e).__name__}); kept verbatim"], []
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
     mapping = {}
@@ -297,7 +366,7 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
             notes.append(f"{unknown} '+' between columns of unknown type kept as addition: use || if they are text")
     try:
         sql = tree.sql(dialect=dialect, pretty=True)
-    except Exception as e:
+    except SQL_ERRORS as e:
         sql = tree.sql(dialect="tsql", pretty=True)
         notes.append(f"could not transpile to {dialect} ({type(e).__name__}); left as T-SQL")
     for key, jinja in mapping.items():

@@ -5,25 +5,78 @@ import argparse
 import json
 import shutil
 import sys
+from decimal import Decimal, InvalidOperation
+from importlib.metadata import version
 from pathlib import Path
 
 import yaml
 
-from . import collineage, crypto, procs, reconcile
-from .assess import assess, mermaid
+from . import collineage, crypto, estate, procs, reconcile
+from .assess import DEFAULT_EFFORT, assess
 from .dbtgen import Generator
 from .dtsx import parse_folder
-from .report import render
+from .report import mermaid, render
 
 TARGETS = ["fabric", "tsql", "snowflake", "databricks", "bigquery", "postgres", "duckdb"]
+# Exit codes: 0 done; 1 the answer is "no" (reconcile-diff found differences); 2 the command could not be run as given.
+
+
+def fail(message):
+    """Stop with a message about what the user gave the command, not with a traceback."""
+    print(f"modernizer: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def existing(path, what, folder=False):
+    """The path, or a clean stop when it does not exist. An option that names nothing must not pass for an empty result."""
+    path = Path(path)
+    if not (path.is_dir() if folder else path.exists()):
+        fail(f"{what} {path} does not exist" + (" or is not a folder" if folder else ""))
+    return path
+
+
+def read_yaml(path, what):
+    """A YAML file that holds a mapping; a clean stop when it is missing, unreadable or something else."""
+    try:
+        data = yaml.safe_load(existing(path, what).read_text(encoding="utf-8"))
+    except (yaml.YAMLError, UnicodeDecodeError, OSError) as error:
+        fail(f"{what} {path} could not be read as YAML: {' '.join(str(error).split())[:200]}")
+    if data is not None and not isinstance(data, dict):
+        fail(f"{what} {path} must hold a mapping of settings, not a {type(data).__name__}")
+    return data or {}
+
+
+def read_effort(path):
+    """The effort assumptions from a file. An unknown setting is refused: a misspelt one would silently change nothing."""
+    effort = read_yaml(path, "effort file")
+    unknown = sorted(set(effort) - set(DEFAULT_EFFORT))
+    rates = effort.get("hours_per_point") or {}
+    if not isinstance(rates, dict):
+        fail(f"effort file {path}: hours_per_point must be a mapping of mode to hours")
+    unknown += sorted(f"hours_per_point.{mode}" for mode in set(rates) - set(DEFAULT_EFFORT["hours_per_point"]))
+    if unknown:
+        fail(f"effort file {path} has settings this tool does not know: {', '.join(unknown)}. Known: {', '.join(sorted(DEFAULT_EFFORT))}; "
+             f"hours_per_point takes {', '.join(sorted(DEFAULT_EFFORT['hours_per_point']))}")
+    return effort
 
 
 def cmd_assess(a):
+    existing(a.folder, "SSIS folder or package")
     packages = parse_folder(a.folder)
     if not packages:
-        raise SystemExit(f"no .dtsx files under {a.folder}")
-    effort = yaml.safe_load(Path(a.effort).read_text(encoding="utf-8")) if a.effort else None
-    procedures = procs.load(a.procedures) if a.procedures else None
+        fail(f"no .dtsx files under {a.folder}")
+    effort = read_effort(a.effort) if a.effort else None
+    procedures = procs.load(existing(a.procedures, "procedure folder", folder=True)) if a.procedures else None
+    if a.ddl:
+        existing(a.ddl, "table definition script or folder")
+    if a.keys:
+        existing(a.keys, "key folder", folder=True)
+    lifetimes = read_yaml(a.data_lifetime, "data lifetime file") if a.data_lifetime else {}
+    endpoints = read_yaml(a.endpoints, "endpoints file").get("endpoints", []) if a.endpoints else []
+    # A package the tool fails on becomes an item scored as manual work; the others are still assessed.
+    packages, failed = estate.isolate(packages, a.target)
+    for name, reason in failed:
+        print(f"WARNING {name}: {reason}", file=sys.stderr)
     result = assess(packages, effort, procedures)
     if procedures is not None:
         sized = sum(1 for i in result["items"] if i["kind"] in ("proc_dml", "proc_query", "proc_repeat"))
@@ -32,7 +85,11 @@ def cmd_assess(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     proj = out / "dbt_project"
-    shutil.rmtree(proj, ignore_errors=True)
+    # Both folders are written anew, so that no file of an earlier run is left among the new ones.
+    for folder in (proj, out / "reconciliation"):
+        if folder.exists():
+            print(f"replacing {folder}: it is rebuilt on every run, so edit a copy of the draft, not the draft")
+            shutil.rmtree(folder, ignore_errors=True)
     table_classes, unread = reconcile.classes_from_ddl(a.ddl) if a.ddl else ({}, 0)
     if a.ddl:
         print(f"table definitions: {len(table_classes)} tables read from {a.ddl}" + (f"; {unread} batch(es) could not be parsed" if unread else ""))
@@ -42,8 +99,6 @@ def cmd_assess(a):
     col_rows = collineage.column_lineage(packages)
     collineage.write_csv(col_rows, out / "column_lineage.csv")
     col = collineage.summary(col_rows)
-    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text(encoding="utf-8")) if a.data_lifetime else {}
-    endpoints = (yaml.safe_load(Path(a.endpoints).read_text(encoding="utf-8")) or {}).get("endpoints", []) if a.endpoints else []
     rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
     crypto.write_csv(rows, out / "crypto_inventory.csv")
     (out / "lineage.mmd").write_text(mermaid(result["edges"]) + "\n", encoding="utf-8")
@@ -67,9 +122,11 @@ def cmd_assess(a):
 
 
 def cmd_crypto(a):
-    lifetimes = yaml.safe_load(Path(a.data_lifetime).read_text(encoding="utf-8")) if a.data_lifetime else {}
-    endpoints = (yaml.safe_load(Path(a.endpoints).read_text(encoding="utf-8")) or {}).get("endpoints", []) if a.endpoints else []
-    packages = parse_folder(a.ssis) if a.ssis else []
+    lifetimes = read_yaml(a.data_lifetime, "data lifetime file") if a.data_lifetime else {}
+    endpoints = read_yaml(a.endpoints, "endpoints file").get("endpoints", []) if a.endpoints else []
+    packages = parse_folder(existing(a.ssis, "SSIS folder or package")) if a.ssis else []
+    if a.keys:
+        existing(a.keys, "key folder", folder=True)
     rows = crypto.inventory(packages, lifetimes, endpoints, a.keys)
     crypto.write_csv(rows, a.out)
     for r in rows:
@@ -78,15 +135,17 @@ def cmd_crypto(a):
 
 
 def cmd_reconcile_diff(a):
-    from decimal import Decimal
     try:
         tolerance = Decimal(a.tolerance)
-    except Exception:
-        raise SystemExit(f"--tolerance must be a number, got '{a.tolerance}'")
-    old, new = reconcile.read_result(a.old), reconcile.read_result(a.new)
+    except InvalidOperation:
+        fail(f"--tolerance must be a number, got '{a.tolerance}'")
+    try:
+        old, new = reconcile.read_result(existing(a.old, "result file")), reconcile.read_result(existing(a.new, "result file"))
+    except (UnicodeDecodeError, OSError) as error:
+        fail(f"a result file could not be read: {error}")
     for side, path, result in (("old", a.old, old), ("new", a.new, new)):
         if "row_count" not in result:  # an empty or unreadable file must not look like a match
-            raise SystemExit(f"{path}: no row_count check found in the {side} result; expected two columns, check_name and check_value")
+            fail(f"{path}: no row_count check found in the {side} result; expected two columns, check_name and check_value")
     diffs = reconcile.diff(old, new, tolerance)
     for check, old, new in diffs:
         print(f"DIFF {check}: old={old} new={new}")
@@ -96,7 +155,10 @@ def cmd_reconcile_diff(a):
 
 
 def cmd_reconcile_queries(a):
-    cols = reconcile.parse_columns(a.columns)
+    try:
+        cols = reconcile.parse_columns(a.columns)
+    except ValueError as error:
+        fail(f"--columns: {error}")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "old.sql").write_text(reconcile.old_query(a.old_table, cols), encoding="utf-8")
@@ -105,9 +167,7 @@ def cmd_reconcile_queries(a):
 
 
 def cmd_column_impact(a):
-    if not Path(a.folder).exists():
-        sys.exit(f"{a.folder} does not exist")
-    rows = collineage.column_lineage(parse_folder(a.folder))
+    rows = collineage.column_lineage(parse_folder(existing(a.folder, "SSIS folder or package")))
     certain, possible = collineage.impact(rows, a.column)
     if not collineage.is_known_column(rows, a.column):
         print(f"{a.column} is not read by any traced column. Check the spelling against column_lineage.csv.")
@@ -125,6 +185,7 @@ def cmd_column_impact(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="modernizer", description="Assess an SSIS estate and draft its dbt replacement.")
+    ap.add_argument("--version", action="version", version=f"modernizer {version('etl-modernizer')}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("assess", help="inventory, estimate, lineage, draft dbt project, report")
     s.add_argument("folder")
@@ -162,6 +223,9 @@ def main(argv=None):
     d.add_argument("--tolerance", default="0", help="allowed absolute difference for numeric checks")
     d.set_defaults(func=cmd_reconcile_diff)
     a = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # a name the console cannot show is written with escapes, not as an error
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     a.func(a)
 
 

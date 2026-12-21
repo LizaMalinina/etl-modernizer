@@ -1,7 +1,6 @@
 """Regression tests for defects found by an independent review. Each test names the input that used to go wrong."""
 import re
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 
@@ -78,7 +77,7 @@ def test_reserved_words_and_odd_component_names_give_valid_sql(tmp_path):
 
 
 def test_pivot_and_tablesample_survive_table_replacement():
-    sql, notes, _ = sqlx.to_dbt_sql("select Id, a, b from dbo.T pivot (sum(x) for y in ([a],[b])) p", lambda t: "{{ ref('t') }}", "tsql")
+    sql, _notes, _ = sqlx.to_dbt_sql("select Id, a, b from dbo.T pivot (sum(x) for y in ([a],[b])) p", lambda t: "{{ ref('t') }}", "tsql")
     assert "PIVOT" in sql.upper() and "{{ ref('t') }}" in sql
 
 
@@ -119,14 +118,14 @@ def test_diff_refuses_results_it_cannot_read(tmp_path, capsys):
     (tmp_path / "ok.csv").write_text("row_count,3\nAmount.sum,10.00\n", encoding="utf-8")
     with pytest.raises(SystemExit) as e:
         main(["reconcile-diff", str(tmp_path / "empty.csv"), str(tmp_path / "empty.csv")])
-    assert "no row_count" in str(e.value)
+    assert e.value.code == 2 and "no row_count" in capsys.readouterr().err
     (tmp_path / "semi.csv").write_text("check_name;check_value\nrow_count;3\nAmount.sum;10\n", encoding="utf-8")
     (tmp_path / "utf16.csv").write_text("row_count\t3\nAmount.sum\t10.0\n", encoding="utf-16")
     main(["reconcile-diff", str(tmp_path / "semi.csv"), str(tmp_path / "utf16.csv")])
     assert "0 difference(s)" in capsys.readouterr().out
     with pytest.raises(SystemExit) as e:
         main(["reconcile-diff", str(tmp_path / "ok.csv"), str(tmp_path / "ok.csv"), "--tolerance", "abc"])
-    assert "must be a number" in str(e.value)
+    assert e.value.code == 2 and "must be a number" in capsys.readouterr().err
 
 
 def test_tolerance_applies_to_sums_only():
@@ -211,8 +210,8 @@ def test_a_table_id_is_split_from_the_right_and_a_written_catalog_wins():
 
 def test_tables_in_other_databases_keep_their_database(tmp_path):
     """One query reads two other databases, on a connection whose own database name contains a dot."""
-    from modernizer.assess import mermaid
     from modernizer.dtsx import Connection, Package, Task
+    from modernizer.report import mermaid
     sql = "insert into dw.FactOrders (a, b) select o.a, c.b from Sales.dbo.Orders o join CRM.dbo.Cust c on o.id = c.id join stg.Local l on l.id = o.id"
     packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=A.B;")}, [Task("t", "Load", "sql", "", sql=sql, connection="DWH")], [])]
     result = assess(packages)

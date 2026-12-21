@@ -44,7 +44,7 @@ def _from_query(cols, cat, sql, typed=None):
     typed = {k.lower(): v for k, v in (typed or {}).items()}
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
-    except Exception:
+    except sqlx.SQL_ERRORS:
         return
     by_table = sqlx.columns_by_table(tree)
     star = any(isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for s in tree.find_all(exp.Select) for e in s.expressions)
@@ -60,7 +60,7 @@ def source_columns(packages):
     """{'catalog.schema.table' (lower case): {column: duckdb type or ''}} for everything the packages read."""
     cols = {}
     for pkg in packages:
-        for t in pkg.tasks:
+        for t in pkg.running_tasks:
             if t.kind == "sql" and t.sql:
                 cat = catalog_of(pkg.connections.get(t.connection))
                 _from_query(cols, cat, t.sql)

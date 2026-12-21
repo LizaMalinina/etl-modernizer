@@ -15,7 +15,7 @@ CONFIDENT = [
     ("ISNULL(Color) ? \"N/A\" : Color", "case when (Color is null) then 'N/A' else Color end"),
     ("ISNULL(LEFT(Code, 2))", "(left(Code, 2) is null)"),
     ('DATEADD("Minute", -5, GETDATE())', "(current_timestamp + interval '-5 minute')"),
-    ('DATEADD("dd", Offset, OrderDate)', "(OrderDate + (Offset) * interval '1 day')"),
+    ('DATEADD("dd", Offset, OrderDate)', "(OrderDate + (\"Offset\") * interval '1 day')"),
     ('DATEPART("yyyy", OrderDate)', "extract(year from OrderDate)"),
     ('REPLICATE("0", 3) + Code', "repeat('0', 3) || Code"),
     ('FINDSTRING(Email, "@", 1)', "strpos(Email, '@')"),

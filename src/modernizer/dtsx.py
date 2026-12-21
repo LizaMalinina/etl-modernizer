@@ -6,8 +6,10 @@ assessment can score it as manual work. Nothing is dropped silently.
 """
 from __future__ import annotations
 
+import contextlib
 import re
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -222,7 +224,7 @@ class Lookup:
 @dataclass(frozen=True)
 class MergeJoin:
     """What a Merge Join component joins. SSIS joins two sorted inputs on the first columns of their sort keys."""
-    join_type: str  # full outer | left | inner; a left join keeps every row of the left input
+    join_type: str  # full outer | left | inner; "" when the package holds a code this tool does not know. A left join keeps the left input
     left: str  # name of the left input; "" when the package lists no inputs
     right: str
     keys: tuple  # ((left column, right column), ...); empty when the package does not state the sort keys of both inputs
@@ -260,6 +262,7 @@ class Component:
     dynamic: str = ""  # why the table or query is only known at run time, if so
     out_types: dict = field(default_factory=dict)  # (output name, column name) -> ColumnType
     aggregations: list = field(default_factory=list)  # [Aggregation], for an Aggregate component
+    error_outputs: list = field(default_factory=list)  # names of the outputs that receive the rows the component failed on
 
     def stated_type(self, output, column):
         """The full type of an output column, or None when the package does not state it."""
@@ -309,11 +312,12 @@ class Component:
             ordered = sorted((facts.sort_position, name) for _ref, name, _lid, facts in columns if facts.input == side and facts.sort_position)[:count]
             return [name for _position, name in ordered] if [position for position, _name in ordered] == list(range(1, count + 1)) else []
 
-        keys = tuple(zip(key_of(left), key_of(right))) if left and right and count else ()
+        keys = tuple(zip(key_of(left), key_of(right), strict=False)) if left and right and count else ()  # no pairs when one side is not stated
         side_of = {ref: ("left" if facts.input == left else "right", name) for ref, name, _lid, facts in columns if facts.input in (left, right)}
         made = [(name, *side_of.get((column_facts(p).links or ("",))[0], ("", ""))) for o in self.outputs for name, _dt, p in o.columns]
         stated = bool(made) and left != "" and right != "" and all(side for _name, side, _source in made)
-        return MergeJoin(JOIN_TYPES.get(str(self.props.get("JoinType", "2")), "inner"), left, right, keys, tuple(made) if stated else (),
+        # an absent join type is the SSIS default, inner; a code this tool does not know stays unknown
+        return MergeJoin(JOIN_TYPES.get(str(self.props.get("JoinType", "2")), ""), left, right, keys, tuple(made) if stated else (),
                          str(self.props.get("TreatNullsAsEqual", "true")).lower() == "true")
 
     def facts(self, output, column):
@@ -332,8 +336,27 @@ class Component:
 
     @property
     def conditions(self):
-        """Conditional split: [(output name, condition)] for the outputs that have one."""
-        return [(o.name, column_facts(o.props).text) for o in self.outputs if column_facts(o.props).text]
+        """Conditional split: [(output name, condition)] for the outputs that have one, in the order SSIS tests them.
+
+        A row leaves through the first output whose condition it meets, so the order is part of the logic.
+        Outputs without a stated order keep the order of the package, after the ones that state it.
+        """
+        stated = [(o, column_facts(o.props).text) for o in self.outputs if column_facts(o.props).text]
+        order = {id(o): _whole(o.props.get("EvaluationOrder")) if (o.props.get("EvaluationOrder") or "").isdigit() else len(stated) + i
+                 for i, (o, _text) in enumerate(stated)}
+        return [(o.name, text) for o, text in sorted(stated, key=lambda pair: order[id(pair[0])])]
+
+    @property
+    def removes_duplicates(self):
+        """Sort: rows with the same sort key are reduced to one."""
+        return self.kind == "sort" and str(self.props.get("EliminateDuplicates", "")).lower() == "true"
+
+    @property
+    def sort_keys(self):
+        """Sort: the input columns it sorts by, in key order."""
+        keyed = [(abs(int(p["NewSortKeyPosition"])), name) for name, p in self.in_cols
+                 if re.fullmatch(r"-?[1-9]\d*", str(p.get("NewSortKeyPosition", "")))]
+        return [name for _position, name in sorted(keyed)]
 
     @property
     def conversions(self):
@@ -369,6 +392,7 @@ class DataFlow:
     components: dict = field(default_factory=dict)  # ref -> Component
     edges: list = field(default_factory=list)  # (from_ref, output_name, to_ref)
     edge_inputs: dict = field(default_factory=dict)  # (from_ref, output_name, to_ref) -> name of the input it arrives on
+    dangling: list = field(default_factory=list)  # (start id, end id) of paths that name a component the data flow does not hold
 
     def upstream(self, ref):
         return [(a, o) for a, o, b in self.edges if b == ref]
@@ -390,6 +414,7 @@ class Task:
     sql_source: str = "DirectInput"  # DirectInput | Variable | FileConnection
     prop_expressions: dict = field(default_factory=dict)  # property name -> SSIS expression
     note: str = ""
+    disabled: bool = False  # the task, or a container it sits in, is disabled: it does not run
 
 
 @dataclass
@@ -402,6 +427,11 @@ class Package:
     variables: dict = field(default_factory=dict)  # "Namespace::Name" -> value, or None when it is an expression
     constraint_expressions: list = field(default_factory=list)  # (from_ref, to_ref, expression)
     format_version: int | None = None
+
+    @property
+    def running_tasks(self):
+        """The tasks that run: everything but disabled tasks and the contents of disabled containers."""
+        return [task for task in self.tasks if not task.disabled]
 
 
 def _props(el):
@@ -522,8 +552,10 @@ def _component(el):
                 source = input_names.get(link) or (by_position.group(1) if by_position else "")
                 code = str(facts.get("AggregationType", "0"))
                 aggregations.append(Aggregation(o.name, name, AGGREGATE_FUNCTIONS.get(code, f"unknown ({code})"), source))
+    error_outputs = [o.get("name") for o in el.findall("outputs/output") if o.get("isErrorOut") == "true"]
     return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
-                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage, out_types=out_types, aggregations=aggregations)
+                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage, out_types=out_types, aggregations=aggregations,
+                     error_outputs=error_outputs)
 
 
 def _dataflow(pipeline):
@@ -534,9 +566,11 @@ def _dataflow(pipeline):
     for p in pipeline.findall("paths/path"):
         m1 = re.match(r"(.+)\.Outputs\[(.+)\]$", p.get("startId", ""))
         m2 = re.match(r"(.+)\.Inputs\[(.+)\]$", p.get("endId", ""))
-        if m1 and m2:
+        if m1 and m2 and m1.group(1) in df.components and m2.group(1) in df.components:
             df.edges.append((m1.group(1), m1.group(2), m2.group(1)))
             df.edge_inputs[(m1.group(1), m1.group(2), m2.group(1))] = m2.group(2)
+        else:  # kept, so that the assessment can score it: a path is never dropped silently
+            df.dangling.append((p.get("startId", ""), p.get("endId", "")))
     return df
 
 
@@ -572,13 +606,22 @@ def _apply_access_mode(comp, variables):
         from_variable("SqlCommandVariable", "SqlCommand")
 
 
-def _walk(parent, conn_by_id, tasks, container=None, event=None):
+def _is_disabled(executable):
+    """A disabled executable does not run. Format 8 writes an attribute, format 6 a property element."""
+    def yes(text):
+        return (text or "").strip().lower() in ("true", "1", "-1")
+    return yes(executable.get(f"{DTS}Disabled")) or any(
+        p.get(f"{DTS}Name") == "Disabled" and yes(p.text) for p in executable.findall(f"{DTS}Property"))
+
+
+def _walk(parent, conn_by_id, tasks, container=None, event=None, disabled=False):
     """Collect the executables under `parent`, including those inside containers and event handlers."""
     execs = parent.find(f"{DTS}Executables")
     for e in (execs.findall(f"{DTS}Executable") if execs is not None else []):
         etype = e.get(f"{DTS}ExecutableType") or e.get(f"{DTS}CreationName") or ""
         kind = task_kind(etype)
-        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container, event=event)
+        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container, event=event,
+                 disabled=disabled or _is_disabled(e))
         t.prop_expressions = {pe.get(f"{DTS}Name"): (pe.text or "").strip() for pe in e.findall(f"{DTS}PropertyExpression")}
         od = e.find(f"{DTS}ObjectData")
         if od is not None:
@@ -599,15 +642,15 @@ def _walk(parent, conn_by_id, tasks, container=None, event=None):
                 t.child_package = (pn.text or "").strip() if pn is not None else None
         tasks.append(t)
         if kind in CONTAINERS:
-            _walk(e, conn_by_id, tasks, container=t.name, event=event)
-        _walk_handlers(e, conn_by_id, tasks, owner=t.name)
+            _walk(e, conn_by_id, tasks, container=t.name, event=event, disabled=t.disabled)
+        _walk_handlers(e, conn_by_id, tasks, owner=t.name, disabled=t.disabled)
 
 
-def _walk_handlers(parent, conn_by_id, tasks, owner=None):
+def _walk_handlers(parent, conn_by_id, tasks, owner=None, disabled=False):
     handlers = parent.find(f"{DTS}EventHandlers")
     for h in (handlers.findall(f"{DTS}EventHandler") if handlers is not None else []):
         name = h.get(f"{DTS}EventName") or h.get(f"{DTS}CreationName") or "event"
-        _walk(h, conn_by_id, tasks, container=owner, event=name)
+        _walk(h, conn_by_id, tasks, container=owner, event=name, disabled=disabled)
 
 
 def _connection(cm, scope="package"):
@@ -620,13 +663,21 @@ def _read_xml(path):
     """Parse an XML file, refusing document type declarations.
 
     Packages come from outside; a DTD is never part of a .dtsx file and is the
-    vehicle for entity-expansion attacks, so its presence is treated as an error.
+    vehicle for entity-expansion attacks, so its presence is treated as an
+    error. The parser itself reports the declaration, whatever the encoding of
+    the file: searching the bytes for "<!DOCTYPE" misses UTF-16 without a byte
+    order mark.
     """
     data = Path(path).read_bytes()
-    # the whole file is checked: a declaration may follow a long comment
-    text = data.decode("utf-16", "ignore") if data[:2] in (b"\xff\xfe", b"\xfe\xff") else data.decode("utf-8", "ignore")
-    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+
+    def refuse(*_declaration):
         raise ValueError("document type declarations are not allowed in a package file")
+
+    checker = expat.ParserCreate()
+    checker.StartDoctypeDeclHandler = refuse
+    checker.EntityDeclHandler = refuse
+    with contextlib.suppress(expat.ExpatError):  # not well formed: the parse below reports that
+        checker.Parse(data, True)
     return ET.fromstring(data)
 
 
@@ -719,7 +770,7 @@ def parse_folder(folder):
                     pass
         try:
             pkgs.append(parse_package(p, project[p.parent]))
-        except (ET.ParseError, ValueError, OSError) as e:
+        except (ET.ParseError, ValueError, OSError, RecursionError) as e:  # RecursionError: containers nested thousands deep
             pkgs.append(unreadable_package(p, f"{type(e).__name__}: {e}"))
     counts = {}
     for pkg in pkgs:

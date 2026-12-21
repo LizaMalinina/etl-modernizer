@@ -143,8 +143,8 @@ def test_live_scan_against_local_tls_server(tmp_path, monkeypatch):
                 c, _a = srv.accept()
                 with ctx.wrap_socket(c, server_side=True) as s:
                     s.recv(1)
-            except Exception:
-                pass
+            except OSError:  # the client closes the connection as soon as the handshake is done
+                continue
     threading.Thread(target=serve, daemon=True).start()
     row = crypto.scan_endpoint({"name": "local", "host": "127.0.0.1", "port": port, "confidential_years": 12})
     assert row["protocol"] == "TLSv1.3" and row["certificate"].startswith("ECDSA-secp256r1")

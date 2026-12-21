@@ -6,11 +6,20 @@ cutover, and an inventory of the cryptographic dependencies of the
 connections.
 
 ```
-pip install -e ".[demo]"
+pip install -e .
 modernizer assess path/to/ssis --out out --target fabric
 ```
 
-Python 3.11 to 3.13 (tested on 3.11 and 3.13).
+Python 3.11 to 3.13; CI runs the tests on all three on Linux and on 3.13 on
+Windows. `pip install -e ".[demo]"` adds dbt and DuckDB to build the draft
+project, `".[dev]"` adds the tests and the linter, and `-c constraints.txt`
+installs the exact versions the tests last ran with.
+
+Packages are treated as input from outside. Names and expressions from a
+package are written into the generated files as text: dbt runs any Jinja it
+finds in a model, comments included, so every file the tool writes is checked
+to hold only the tool's own. A package the tool fails on is scored as manual
+work and the others are still assessed.
 
 ## What you get
 
@@ -34,7 +43,7 @@ Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `d
 | OLE DB / ADO.NET source (table or query) | `ref()` to a staging model or to the model that loads the table; T-SQL transpiled to the target dialect |
 | Each table read from a source system | one thin staging model `stg_<source>__<table>`, the only place a `source()` is read |
 | Each table the estate loads | `dim_*` / `fct_*` in `marts` when the table is named as a dimension or fact, otherwise `int_*` in `intermediate` |
-| Lookup | join chosen from the package: inner join when unmatched rows are redirected, anti-join for the no-match output, left join plus a `relationships` test otherwise |
+| Lookup | join chosen from the package: inner join when unmatched rows are redirected, anti-join for the no-match output and for the error output, left join otherwise. A `relationships` test is added when the reference table is loaded by the estate and there is one join column; a lookup that must match and gets no test is marked for review with a note |
 | Derived column, conditional split, data conversion | select expressions and where clauses; SSIS expressions translated, flagged with a reason when not certain |
 | Aggregate, union all | group by, union all |
 | Merge join | join on the first sort key columns of the two inputs, as the package states them, with the output columns and the left and right side from the package; `is not distinct from` when the package matches NULL keys |
@@ -45,7 +54,10 @@ Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `d
 | Reject rows to a flat file | warn-level singular test |
 | Export to a flat file or blob storage | model holding the exported rows; the export itself is listed for the scheduler |
 | Union All | `union all` with the package's column mapping; unmapped columns are NULL |
-| Truncate, sort, multicast, row count | dropped, with the reason |
+| Conditional split | a row leaves through the first output whose condition it meets, in the order SSIS tests them; the rest goes to the default output |
+| Sort that removes duplicate sort values | one row per sort key, marked for review: which row is kept is not defined, as in SSIS |
+| Truncate, plain sort, multicast, row count | dropped, with the reason |
+| Disabled task, or anything in a disabled container | listed as disabled; nothing is generated for it |
 | Execute Package, precedence constraints | replaced by the dbt DAG; listed for the scheduler |
 
 It also finds columns that other packages read from a table but that no data
@@ -69,6 +81,15 @@ Each of these is counted, scored and listed as manual work rather than dropped. 
   sort keys of both inputs (the join condition is then left as a TODO).
 - Fuzzy Lookup, Term Extraction, Term Lookup, Data Mining Query, lookups
   against a cache connection.
+- Rows that leave a component through its error output, other than a lookup's:
+  which rows fail at run time is not in the package, so the step is an empty
+  placeholder.
+- A conversion to a type with no one meaning on every target (a time of day, a
+  timestamp with offset), an aggregate whose input column the package does not
+  state, a destination that names no table.
+- In Execute SQL tasks: a MERGE that deletes, updates conditionally or sets
+  other values than it inserts; a statement that reads a temporary table or a
+  table function.
 - Tables or queries supplied by a variable or a property expression at run time.
 - Package files it cannot read: package format below 6 (SSIS 2005/2008),
   encrypted packages, invalid XML.
@@ -96,8 +117,9 @@ only; nothing is guessed.
 modernizer reconcile-diff old/fct_sales.csv new/fct_sales.csv --tolerance 0.01
 ```
 
-prints every check that differs and exits with status 1 if there is one, or if
-either file has no `row_count` check (an empty or unreadable result). The
+prints every check that differs and exits with status 1 if there is one. It
+exits with status 2 when it could not compare: a file is missing, or has no
+`row_count` check (an empty or unreadable result). The
 tolerance applies to sums only. The
 cutover procedure is in [`src/modernizer/reconciliation-runbook.md`](src/modernizer/reconciliation-runbook.md),
 which is also written to `out/reconciliation/RUNBOOK.md`.
@@ -153,7 +175,14 @@ A candidate is never reported as a source, and `modernizer column-impact`
 prints certain and possible dependencies separately, follows tables that are
 loaded by one flow and read by another, and says how many columns are untraced.
 The output is deterministic: the same packages always give the same file, byte
-for byte.
+for byte, with the same version of the SQL library (`constraints.txt`). The one
+exception is the date on `report.html`; set `SOURCE_DATE_EPOCH` to fix it.
+
+In the CSV files a cell that a spreadsheet could take for a formula (it starts
+with `=`, `+`, `-` or `@` and is not a number) gets a leading apostrophe;
+`assessment.json` holds the values as they are. An `INSERT` without a column
+list fills its table by position, so its rows are named `(column 1)`,
+`(column 2)`: the table's column names are not in the package.
 
 On the 105 distinct real packages there are 1,047 rows:
 
@@ -204,7 +233,7 @@ chapters. Results before and after the hardening work, from
 | Packages that run through parse, assess and generate without an exception | 137 of 137 | 137 of 137 |
 | Packages where every executable and component in the XML is accounted for | 131 of 137 | 137 of 137 |
 | Packages with at least one unrecognised task or component type | 39 | 0 |
-| Draft models marked AUTO although their SQL could not be parsed | 26 of 125 | 0 of 127 |
+| Draft models marked AUTO although their SQL could not be parsed | 26 of 125 | 0 of 134 |
 | Repositories that run as one estate (all packages together) | 3 of 4 | 4 of 4 |
 | Data flow expressions translated with confidence | not comparable (see below) | 48 of 95 |
 
@@ -280,7 +309,13 @@ at pinned commits.
   checked to be T-SQL (DATEADD, bit, varchar lengths) but not run.
 - **Not everything is caught yet.** Project connection files that cannot be
   read are ignored without a message. A schema or table name that contains a
-  dot is not supported (a database name may). These are tracked as issues.
+  dot is not supported (a database name may).
+- **Reserved words are quoted from each vendor's published list.** Only
+  DuckDB's is checked against the engine; the others were read from the
+  documentation in December 2026 and not run.
+- **A package that only fails together with others still stops the run.**
+  Each package is tried on its own first; a failure that needs two packages
+  is not caught.
 - **Real-package SQL runs on empty tables only.** The demo builds the synthetic
   estate with data. Models from the real packages are built on DuckDB against
   empty stand-in tables, so validity is checked and results are not. Nothing
@@ -307,20 +342,21 @@ at pinned commits.
   invisible to it.
 - The live TLS scan must run on a machine with OpenSSL 3.5+, otherwise it
   reports "inconclusive" rather than guess.
-- Python 3.10 is allowed by `pyproject.toml` but untested; the demo extra
-  needs 3.11.
+- Type hints are sparse and no type checker runs (#29).
 
 ## Demo and tests
 
 ```
-pytest -q                  # 239 tests, including the real-package fixtures and a dbt build of their SQL
-pytest -q -m "not slow"    # the same without the dbt build: about a quarter of the time
-tools/run_demo.sh          # assess the sample estate, generate for DuckDB, build with dbt
+pip install -e ".[dev]" -c constraints.txt
+pytest -q                  # 328 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q -m "not slow"    # the same without the dbt build
+ruff check src tests tools
+bash tools/run_demo.sh     # assess the sample estate, generate for DuckDB, build with dbt
 ```
 
 The demo ends with `PASS=26 WARN=1` (19 models, of which 9 are staging models);
-the warning is the reject-row test firing on purpose. `.github/workflows/tests.yml` runs both on Python 3.11, 3.12 and
-3.13 for every pull request.
+the warning is the reject-row test firing on purpose. `.github/workflows/tests.yml` runs the linter, the tests and the demo on
+Python 3.11, 3.12 and 3.13 for every pull request, and the tests on Windows.
 
 ```
 python tools/fetch_real_packages.py                    # download the 137 real packages
@@ -341,4 +377,5 @@ secret for 10+ years, P3 is authentication only.
 ## Open work
 
 Tracked as issues, not here: effort calibration (#6), more input formats (#8),
-typed parser facts (#12), what the column lineage does not trace (#17).
+what the column lineage does not trace (#17), type hints and the remaining
+points of the engineering audit (#29).

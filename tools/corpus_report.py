@@ -30,18 +30,17 @@ CAST = re.compile(r"\((DT_[A-Z0-9_]+)")
 
 
 def expressions(pkg):
-    """Yield (where, expression) for every SSIS expression the parser exposes."""
+    """Yield (where, expression) for every SSIS expression the generator translates:
+    split conditions, derived columns, and columns a derived column replaces in place."""
     for t in pkg.tasks:
         if not t.dataflow:
             continue
         for c in t.dataflow.components.values():
             for output, condition in c.conditions:
                 yield f"{pkg.name}/{t.name}/{c.name}/{output}", condition
-            for o in c.outputs:
-                for name, _dt, _p in o.columns:
-                    raw = c.facts(o.name, name).text
-                    if raw:
-                        yield f"{pkg.name}/{t.name}/{c.name}/{name}", raw
+            for made in c.derivations:
+                if made.expression:
+                    yield f"{pkg.name}/{t.name}/{c.name}/{made.column}", made.expression
 
 
 def raw_counts(path):
@@ -156,7 +155,7 @@ def main():
     if a.json:
         a.json.write_text(json.dumps({
             "packages": n, "clean": len(clean), "failed": failed,
-            "stage_fail": {k: v for k, v in stage_fail.items()},
+            "stage_fail": dict(stage_fail),
             "empty": empty, "modes": dict(modes), "unaccounted": unaccounted, "with_unknown": len(with_unknown),
             "models": models, "auto_unparsed": auto_unparsed, "estates": len(estates), "estate_fail": estate_fail,
             "unknown_components": dict(unknown_comp), "unknown_tasks": dict(unknown_task),

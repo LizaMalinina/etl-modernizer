@@ -20,6 +20,10 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cryptography.exceptions import UnsupportedAlgorithm
+
+from . import safetext
+
 PQ_GROUPS = ("MLKEM", "KYBER", "FRODO", "BIKE", "HQC")
 PQ_SIGS = ("ML-DSA", "MLDSA", "DILITHIUM", "SLH-DSA", "SPHINCS", "FALCON")
 
@@ -110,6 +114,7 @@ def from_ssis(packages, lifetimes=None):
 
 def describe_cert(der_or_pem):
     from cryptography import x509
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
     cert = x509.load_pem_x509_certificate(der_or_pem) if der_or_pem.lstrip().startswith(b"-----") else x509.load_der_x509_certificate(der_or_pem)
     key = cert.public_key()
@@ -125,7 +130,7 @@ def describe_cert(der_or_pem):
         kd = type(key).__name__
     try:
         sig = cert.signature_algorithm_oid._name
-    except Exception:
+    except (AttributeError, ValueError, UnsupportedAlgorithm):
         sig = "unknown"
     pq = any(s in (kd + sig).upper().replace("_", "-") for s in PQ_SIGS)
     return {"key": kd, "sig": sig, "expires": cert.not_valid_after_utc.date().isoformat(), "pq": pq,
@@ -139,10 +144,10 @@ def scanner_can_see_hybrid():
     if not exe:
         return False, "openssl CLI not found"
     try:
-        v = subprocess.run([exe, "version"], capture_output=True, timeout=5).stdout.decode().split()[1]
+        v = subprocess.run([exe, "version"], capture_output=True, timeout=5, check=False).stdout.decode().split()[1]
         major, minor = (int(x) for x in v.split(".")[:2])
         return (major, minor) >= (3, 5), f"OpenSSL {v}"
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):  # not runnable, timed out, or an answer in another format
         return False, "openssl version unknown"
 
 
@@ -153,9 +158,9 @@ def _openssl_group(host, port, timeout):
         return ""
     try:
         r = subprocess.run([exe, "s_client", "-connect", f"{host}:{port}", "-servername", host, "-brief"],
-                           input=b"", capture_output=True, timeout=timeout)
+                           input=b"", capture_output=True, timeout=timeout, check=False)
         txt = (r.stdout + r.stderr).decode(errors="replace")
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return ""
     m = re.search(r"(?:Negotiated TLS1\.3 group|Server Temp Key|Peer Temp Key):\s*([^\n,]+)", txt)
     return m.group(1).strip() if m else ""
@@ -179,7 +184,7 @@ def scan_endpoint(ep, timeout=6):
             row["protocol"] = s.version() or ""
             cipher = s.cipher()[0] if s.cipher() else ""
             der = s.getpeercert(binary_form=True)
-    except Exception as e:
+    except (OSError, ValueError) as e:  # refused, timed out, not TLS (ssl.SSLError is an OSError), or a host name that is no host name
         row["findings"] = f"no direct TLS handshake ({type(e).__name__}): plaintext service, STARTTLS-style protocol, or unreachable from here"
         row["priority"] = priority("unknown", years)
         return row
@@ -219,7 +224,12 @@ def scan_files(folder):
         if f.suffix.lower() in (".pem", ".crt", ".cer"):
             try:
                 c = describe_cert(f.read_bytes())
-            except Exception:
+            except (ValueError, TypeError, OSError, UnsupportedAlgorithm) as error:
+                # A file that cannot be read is listed with the reason: it may still be a certificate in use.
+                rows.append({"asset": f.name, "evidence": "file", "kind": "certificate", "endpoint": "", "used_by": "", "data": "",
+                             "confidential_years": None, "protocol": "", "key_exchange": "", "certificate": "", "expires": "",
+                             "exposure": "unknown", "priority": "P2?",
+                             "findings": f"could not be read as a certificate ({type(error).__name__}): inspect it by hand"})
                 continue
             rows.append({"asset": f.name, "evidence": "file", "kind": "certificate", "endpoint": c["subject"], "used_by": "", "data": "",
                          "confidential_years": None, "protocol": "", "key_exchange": "", "certificate": f"{c['key']} / {c['sig']}", "expires": c["expires"],
@@ -256,4 +266,4 @@ def write_csv(rows, path):
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
-        w.writerows(rows)
+        w.writerows({key: safetext.csv_cell(value) for key, value in row.items()} for row in rows)

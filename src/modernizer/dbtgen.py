@@ -11,13 +11,18 @@ import sqlglot
 import yaml
 from sqlglot import exp
 
-from . import reconcile, sqlx, ssisexpr, standin
-from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
+from . import reconcile, safetext, sqlx, ssisexpr, standin
+from .assess import WEIGHTS, catalog_of, comp_tables, component_key, is_reject_path
 
 AGG = {"count": "count({c})", "count all": "count(*)", "count distinct": "count(distinct {c})", "sum": "sum({c})", "avg": "avg({c})",
        "min": "min({c})", "max": "max({c})"}  # dtsx.Aggregation.function -> SQL
+# SSIS type code -> generic SQL type. Only codes whose meaning is the same on every target are listed: a code
+# that is not here (a time of day, a timestamp with offset) makes the step manual work, it is not cast to text.
 DTYPES = {"i1": "smallint", "i2": "smallint", "i4": "int", "i8": "bigint", "r4": "float", "r8": "float", "numeric": "numeric(18,4)",
-          "cy": "numeric(19,4)", "bool": "boolean", "dbDate": "date", "dbTimeStamp": "timestamp", "date": "timestamp"}
+          "cy": "numeric(19,4)", "bool": "boolean", "dbDate": "date", "dbTimeStamp": "timestamp", "date": "timestamp",
+          "ui1": "smallint", "ui2": "int", "ui4": "bigint", "ui8": "numeric(20,0)", "decimal": "numeric(29,4)", "guid": "uuid",
+          "dbTimeStamp2": "timestamp", "bytes": "bytea", "image": "bytea"}
+TEXT_TYPES = ("str", "wstr", "text", "nText", "")  # "": the package states no type
 RANK = {"auto": 0, "dropped": 0, "ingest": 1, "orchestration": 1, "review": 1, "manual": 2}
 STATUS = {0: "AUTO", 1: "REVIEW", 2: "MANUAL WORK NEEDED"}
 
@@ -79,8 +84,9 @@ class Flow:
         self.q, self.sqltype, self.placeholder, self.dialect = gen.q, gen.sqltype, gen.placeholder, gen.dialect
         self.ctes, self.notes, self.tests, self.extras = [], [], [], {}
         self.names, self.cols_of, self.rank, self.used = {}, {}, 0, set()
+        self.walking = set()  # the steps being built right now, to notice components that feed each other
         self.handlers = {"source": self.source, "file_source": self.file_source, "derived": self.derived, "lookup": self.lookup,
-                         "split": self.split, "aggregate": self.aggregate, "convert": self.convert, "union": self.union,
+                         "split": self.split, "aggregate": self.aggregate, "convert": self.convert, "union": self.union, "sort": self.sort,
                          "merge_join": self.merge_join, "scd": self.dimension}
 
     def result(self, end_ref, end_out):
@@ -92,7 +98,7 @@ class Flow:
     def add(self, key, name, sql, cols):
         """Add a CTE and return its name, which is unique in the model and a plain identifier."""
         n = sqlx.snake(name)
-        if not sqlx.is_plain_identifier(n):  # a CTE name must not start with a digit or be a reserved word
+        if not sqlx.is_plain_identifier(n, self.dialect):  # a CTE name must not start with a digit or be a reserved word
             n = f"step_{n}"
         base, i = n, 2
         while n in self.used:
@@ -110,9 +116,12 @@ class Flow:
 
     def conv(self, sql, cat):
         """T-SQL of a component -> target SQL. A statement that could not be converted makes the model manual work."""
+        before = len(self.notes)
         out, tree = self.gen.conv(sql, cat, self.me, self.notes)
         if self.gen.conv_failed:
             self.manual()
+        elif len(self.notes) > before:  # a parameter to set, an operator that may mean something else
+            self.rank = max(self.rank, 1)
         return out, tree
 
     def resolve(self, tid):
@@ -123,9 +132,20 @@ class Flow:
         """Name of the CTE that holds the rows leaving component `ref` through output `out`."""
         c = self.df.components[ref]
         redirect = c.kind == "lookup" and c.lookup.no_match == "redirect"
-        key = (ref, out if c.kind == "split" or redirect else None)
+        failed_rows = out is not None and out in c.error_outputs
+        key = (ref, out if c.kind in ("split", "aggregate") or redirect or failed_rows else None)
         if key in self.names:
             return self.names[key]
+        if key in self.walking:  # the path came back to a component it is still building: the flow is a loop
+            self.manual(f"'{c.name}' is fed by its own output through other components: a data flow cannot be a loop, the path is cut here")
+            return self.add(("loop", key), f"{c.name} loop", self.placeholder([], f"'{c.name}' is part of a loop of components"), None)
+        self.walking.add(key)
+        try:
+            return self._build(c, ref, out, key, failed_rows)
+        finally:
+            self.walking.discard(key)
+
+    def _build(self, c, ref, out, key, failed_rows):
         ups = [self.build(a, o) for a, o in self.df.upstream(ref)]
         prev = ups[0] if ups else None
         s = Step(c, ref, out, key, ups, prev, self.cols_of.get(prev), catalog_of(self.pkg.connections.get(c.connection)), component_key(c))
@@ -135,18 +155,49 @@ class Flow:
             self.manual(f"'{c.name}': {', '.join(dyn)} is set by an expression at run time; the design-time value was used")
         if c.dynamic:
             self.manual(f"'{c.name}': {c.dynamic}")
+        if failed_rows and not (c.kind == "lookup" and prev is not None):
+            return self.failed_rows(s)
         if c.kind in ("source", "file_source"):
             return self.handlers[c.kind](s)
         if prev is None:
             self.manual(f"'{c.name}' has no input in the package: connect it to a source")
             expected = [(nm, c.in_types.get(nm, "")) for nm, _p in c.in_cols]
             return self.add(key, c.name, self.placeholder(expected, f"'{c.name}' has no input in the package"), [nm for nm, _dt in expected] or None)
-        if c.kind in self.PASS_THROUGH:
+        if c.kind in self.PASS_THROUGH and not c.removes_duplicates:
             self.names[key] = prev
             return prev
         return self.handlers.get(c.kind, self.unconverted)(s)
 
     # ---- one handler per kind of component. Each returns the name of the CTE it added.
+    def failed_rows(self, s):
+        """The path leaves the component through its error output: the rows it failed on at run time.
+
+        Which rows fail (a truncation, a conversion error) is not in the package, so the step is a
+        typed, empty placeholder and the model is manual work. A lookup is the exception and is
+        handled by its own method: nearly all of its failures are rows without a match.
+        """
+        c = s.c
+        columns = [(x[0], x[1]) for o in c.outputs for x in o.columns] if c.kind in ("source", "file_source") else [(n, "") for n in s.pcols or []]
+        reason = f"rows that '{c.name}' failed on at run time (its error output '{s.out}') cannot be derived from the package"
+        self.manual(f"{reason}: replace the placeholder with the rule that finds those rows")
+        return self.add(s.key, f"{c.name} errors", self.placeholder(columns, reason), [n for n, _dt in columns] or None)
+
+    def sort(self, s):
+        """A sort that removes rows with duplicate sort values. A plain sort never gets here."""
+        c, keys = s.c, s.c.sort_keys
+        if not keys or not s.pcols:
+            self.manual(f"sort '{c.name}' removes rows with duplicate sort values, but its "
+                        + ("sort keys" if not keys else "incoming columns") + " are not known: rows pass through with their duplicates")
+            self.names[s.key] = s.prev
+            return s.prev
+        by = ", ".join(self.q(k) for k in keys)
+        self.notes.append(f"sort '{c.name}' removes rows with duplicate sort values: one row per ({', '.join(keys)}) is kept. "
+                          "SSIS does not define which one, and neither does this model: if it matters, order by a column that decides")
+        kept = ind(",\n".join(self.q(n) for n in s.pcols))
+        sql = (f"select\n{kept}\nfrom (\n    select\n        *,\n"
+               f"        row_number() over (partition by {by} order by {by}) as row_in_sort_key\n    from {s.prev}\n) as numbered\nwhere row_in_sort_key = 1")
+        return self.add(s.key, c.name, sql, s.pcols)
+
     def source(self, s):
         c = s.c
         out_cols = [(x[0], x[1]) for o in c.outputs for x in o.columns]
@@ -185,6 +236,8 @@ class Flow:
             if made.replaces:  # "replace column": the expression sits on the input column
                 replaced[made.column] = tr(made.column, made.expression)
             else:
+                if not made.expression:
+                    self.manual(f"derived column {made.column} in '{c.name}' has no expression in the package: generated as NULL")
                 exprs.append(f"{tr(made.column, made.expression or 'null')} as {self.q(made.column)}")
                 new.append(made.column)
         if replaced and pcols:
@@ -223,9 +276,14 @@ class Flow:
         if not joins:
             self.manual(f"lookup '{c.name}': join columns not found in the package")
         on = " and ".join(f"p.{self.q(a)} = r.{self.q(b)}" for a, b in joins) or "1 = 1 /* TODO join keys */"
-        if no_match == "redirect" and s.out is not None and "no match" in s.out.lower():
-            # rows that found no reference row leave through the no-match output
+        through_errors = s.out is not None and s.out in c.error_outputs
+        if through_errors or (no_match == "redirect" and s.out is not None and "no match" in s.out.lower()):
+            # rows that found no reference row leave through the no-match output, or through the error output
             where = f"\nwhere r.{self.q(joins[0][1])} is null" if joins else "\nwhere 1 = 0 /* TODO no-match rows need the join keys */"
+            if through_errors:
+                self.notes.append(f"lookup '{c.name}': its error output is generated as the rows without a match. "
+                                  "Rows it failed on for another reason (a truncated value) are not in it")
+                self.rank = max(self.rank, 1)
             return self.add(s.key, f"{c.name} no match", f"select\n    p.*\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}{where}", pcols)
         sel = "".join(f",\n    r.{self.q(b)} as {self.q(a)}" for a, b in copies)
         if no_match in ("redirect", "error_output"):
@@ -240,6 +298,11 @@ class Flow:
                 if no_match == "ignore":
                     rel["config"] = {"severity": "warn"}
                 self.tests.append((joins[0][0], {"relationships": rel}))
+            elif no_match == "fail" and joins:
+                # SSIS stopped the package on a row without a match; a left join lets it through with NULLs
+                self.notes.append(f"lookup '{c.name}' failed the package when a row found no match. No test could be generated for that here: "
+                                  f"add a relationships test on {', '.join(a for a, _b in joins)}, or the model passes such rows with NULLs")
+                self.rank = max(self.rank, 1)
             sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
         return self.add(s.key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
 
@@ -252,30 +315,56 @@ class Flow:
                 self.rank = 2
                 self.notes.append(f"split condition '{output}' needs review ({'; '.join(why)}): {raw}")
             conds.append((output, sql))
-        mine = dict(conds).get(s.out)
-        where = mine if mine else ("not (" + " or ".join(f"coalesce({sql}, false)" if self.dialect not in ("tsql", "fabric") else sql for _n, sql in conds) + ")" if conds else "1 = 1")
+        # SSIS tests the conditions in order and sends a row to the first output whose condition it meets;
+        # a row that meets none goes to the default output. "None of these is true" is written as a case
+        # expression, so that a condition that is NULL counts as not met on every target.
+        def none_of(conditions):
+            return "case when " + " or ".join(f"({sql})" for sql in conditions) + " then 1 else 0 end = 0"
+
+        position = next((i for i, (output, _sql) in enumerate(conds) if output == s.out), None)
+        if position is None:  # the default output
+            where = none_of([sql for _output, sql in conds]) if conds else "1 = 1"
+        else:
+            earlier = [sql for _output, sql in conds[:position]]
+            where = f"({conds[position][1]})" + (f"\n    and {none_of(earlier)}" if earlier else "")
         return self.add(s.key, f"{c.name} {s.out or ''}", f"select *\nfrom {s.prev}\nwhere {where}", s.pcols)
 
     def aggregate(self, s):
         c = s.c
+        # An Aggregate can have several outputs, each with its own grouping: the path says which one it leaves through.
+        outputs = list(dict.fromkeys(agg.output for agg in c.aggregations))
+        mine = [agg for agg in c.aggregations if agg.output == s.out]
+        if not mine:
+            mine = c.aggregations
+            if len(outputs) > 1:
+                self.manual(f"aggregate '{c.name}' has {len(outputs)} outputs and the package does not say which one this path leaves through: "
+                            "the columns of all of them are in one query; split it by hand")
         groups, aggs = [], []
-        for agg in c.aggregations:
-            source = agg.source or agg.column
-            if agg.function == "group by":
-                groups.append((source, agg.column))
-            elif agg.function in AGG:
-                aggs.append((AGG[agg.function].format(c=self.q(source)), agg.column))
+        for agg in mine:
+            if agg.function == "group by" and agg.source:
+                groups.append((agg.source, agg.column))
+            elif agg.function == "count all":
+                aggs.append((AGG[agg.function], agg.column))
+            elif agg.function in AGG and agg.source:
+                aggs.append((AGG[agg.function].format(c=self.q(agg.source)), agg.column))
+            elif agg.function in AGG or agg.function == "group by":  # the input column is not stated: do not guess it from the output name
+                aggs.append((f"null /* TODO {safetext.in_comment(agg.function)} of which column? */", agg.column))
+                self.manual(f"aggregate '{c.name}': the package does not say which input column {agg.column} ({agg.function}) is computed from")
             else:  # a function this tool does not know: say so, do not put a sum in its place
-                aggs.append((f"null /* TODO aggregation {agg.function} of {source} */", agg.column))
+                source = agg.source or agg.column
+                aggs.append((f"null /* TODO aggregation {safetext.in_comment(f'{agg.function} of {source}')} */", agg.column))
                 self.manual(f"aggregate '{c.name}': column {agg.column} uses an aggregation this tool does not know ({agg.function})")
         sel = [f"{self.q(src)} as {self.q(n)}" if src != n else self.q(src) for src, n in groups] + [f"{a} as {self.q(n)}" for a, n in aggs]
         sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {s.prev}" + ("\ngroup by " + ", ".join(self.q(src) for src, _ in groups) if groups else "")
-        return self.add(s.key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])
+        return self.add(s.key, c.name if len(outputs) < 2 else f"{c.name} {s.out or ''}", sql, [n for _s, n in groups] + [n for _a, n in aggs])
 
     def convert(self, s):
         c, pcols = s.c, s.pcols
         ex, new = [], []
         for made in c.conversions:
+            if made.code not in DTYPES and made.code not in TEXT_TYPES:  # never cast to text without saying so
+                self.manual(f"data conversion '{c.name}': column {made.column} is converted to SSIS type '{made.code}', "
+                            "which this tool has no target type for: it is cast to text here; choose the type by hand")
             ex.append(f"cast({self.q(made.source)} as {self.sqltype(made.code, c.stated_type(made.output, made.column))}) as {self.q(made.column)}")
             new.append(made.column)
         return self.add(s.key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {s.prev}", (pcols + new) if pcols else None)
@@ -285,7 +374,7 @@ class Flow:
         c = s.c
         out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
         branches, mapped_all = [], bool(out_cols)
-        for (a, o), u in zip(self.df.upstream(s.ref), s.ups):
+        for (a, o), u in zip(self.df.upstream(s.ref), s.ups, strict=True):
             mapping = c.union_mapping(self.df.edge_inputs.get((a, o, s.ref)))
             if out_cols and mapping:
                 sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
@@ -299,7 +388,7 @@ class Flow:
     def merge_join(self, s):
         c, ups, prev = s.c, s.ups, s.prev
         join = c.merge_join
-        arrives = {self.df.edge_inputs.get((a, o, s.ref)): u for (a, o), u in zip(self.df.upstream(s.ref), ups)}
+        arrives = {self.df.edge_inputs.get((a, o, s.ref)): u for (a, o), u in zip(self.df.upstream(s.ref), ups, strict=True)}
         sided = len(ups) == 2 and bool(join.left) and join.left in arrives and join.right in arrives
         # the left input is the one a left join keeps; without the input names the order of the paths is all there is
         left, right = (arrives[join.left], arrives[join.right]) if sided else (prev, ups[1] if len(ups) > 1 else prev)
@@ -308,8 +397,8 @@ class Flow:
             compare = "is not distinct from" if join.nulls_match else "="
             on = " and ".join(f"a.{self.q(a)} {compare} b.{self.q(b)}" for a, b in join.keys)
             if join.nulls_match:
-                self.notes.append(f"merge join '{c.name}': a NULL key matches a NULL key, as the package sets it (is not distinct from); "
-                                  "use = if the keys are never NULL")
+                self.notes.append(f"merge join '{c.name}': a NULL key matches a NULL key, as in SSIS (is not distinct from"
+                                  + (", which needs SQL Server 2022 or later" if self.dialect == "tsql" else "") + "); use = if the keys are never NULL")
         else:
             # the join condition is a TODO, so the model cannot be right as generated
             unfed = [name for name in (join.left, join.right) if name and name not in arrives]
@@ -323,15 +412,22 @@ class Flow:
             select, out_cols = "select\n" + ind(",\n".join(made)), [name for name, _side, _source in join.columns]
         else:
             select, out_cols = "select a.*, b.*", None
-        return self.add(s.key, c.name, f"{select}\nfrom {left} as a\n{join.join_type} join {right} as b\n    on {on}", out_cols)
+        if not join.join_type:
+            self.manual(f"merge join '{c.name}': the package holds a join type this tool does not know: written as an inner join; choose the join by hand")
+        return self.add(s.key, c.name, f"{select}\nfrom {left} as a\n{join.join_type or 'inner'} join {right} as b\n    on {on}", out_cols)
 
     def dimension(self, s):
         """Slowly changing dimension: the rows pass through; the history is kept by a snapshot of the model."""
         roles = s.c.dimension_roles
         self.extras["scd"] = {"key": list(roles.key), "type1": list(roles.type1), "type2": list(roles.type2), "fixed": list(roles.fixed)}
         for k in roles.key:
-            self.tests.append((k, "unique"))
+            if len(roles.key) == 1:  # a column of a composite key is not unique by itself
+                self.tests.append((k, "unique"))
             self.tests.append((k, "not_null"))
+        if len(roles.key) > 1:
+            self.notes.append(f"the business key is the combination ({', '.join(roles.key)}): add a test that the combination is unique")
+        if not roles.key:
+            self.manual(f"slowly changing dimension '{s.c.name}' names no business key column: the snapshot cannot be generated")
         self.notes.append(f"slowly changing dimension: history columns {list(roles.type2)} are tracked by snapshot {self.me}_snapshot; "
                           f"this model holds current values. Decide whether consumers read the model or the snapshot")
         self.names[s.key] = s.prev
@@ -348,7 +444,7 @@ class Flow:
         extra = "".join(f",\n    cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in added)
         if added:
             self.notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt, _stated in added)}: emitted as nulls")
-        return self.add(s.key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
+        return self.add(s.key, c.name, f"-- TODO port '{safetext.in_comment(c.name)}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
                         (pcols + [nm for nm, _dt, _stated in added]) if pcols else None)
 
 
@@ -369,7 +465,7 @@ class Generator:
 
     def q(self, name):
         """Column name as it must be written in the target dialect (quoted when it is not a plain identifier)."""
-        if sqlx.is_plain_identifier(name or ""):
+        if sqlx.is_plain_identifier(name or "", self.dialect):
             return name
         return exp.to_identifier(name or "", quoted=True).sql(dialect=self.dialect)
 
@@ -383,6 +479,8 @@ class Generator:
         if stated is not None and stated.code == ssis_type:
             if ssis_type == "numeric" and stated.precision:
                 generic = f"numeric({stated.precision},{stated.scale})"
+            elif ssis_type == "decimal":  # DT_DECIMAL holds 29 digits; the package states the scale
+                generic = f"numeric(29,{stated.scale})"
             elif ssis_type in ("str", "wstr") and stated.length:
                 generic = f"varchar({stated.length})"
         return sqlx.render_type(generic, self.dialect)
@@ -390,7 +488,7 @@ class Generator:
     def placeholder(self, cols, comment):
         """A CTE body with the right column names and types and no rows."""
         body = ",\n".join(f"cast(null as {self.sqltype(dt)}) as {self.q(n)}" for n, dt in cols) or "1 as todo_missing_columns"
-        return f"-- TODO {comment}\nselect\n{ind(body)}\nfrom (select 1 as one) as todo\nwhere 1 = 0"
+        return f"-- TODO {safetext.in_comment(comment)}\nselect\n{ind(body)}\nfrom (select 1 as one) as todo\nwhere 1 = 0"
 
     # ------------------------------------------------------------ resolving
     def resolve(self, tid, me=None):
@@ -411,12 +509,11 @@ class Generator:
             known = {t: {c.lower(): reconcile.class_of_sql_type(typ) for c, typ in cols.items() if typ}
                      for t, cols in standin.source_columns(list(self.pk.values())).items()}
             for pkg in self.pk.values():
-                for t in pkg.tasks:
+                for t in pkg.running_tasks:
                     for c in (t.dataflow.components.values() if t.dataflow else []):
-                        if c.kind == "destination" and c.col_map:
-                            if c.table_name:
-                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(c.table_name)).lower()
-                                known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
+                        if c.kind == "destination" and c.col_map and c.table_name:
+                            tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(c.table_name)).lower()
+                            known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
             # A DDL script that names no catalog describes the table of that schema and name in every catalog
             # the estate uses; one that names it describes that table only.
             estate = {t.lower() for e in self.result["edges"] for t in (e["src"], e["dst"])} | {w.table.lower() for w in self.result["writers"]} | set(known)
@@ -435,7 +532,7 @@ class Generator:
         s = self.sources.setdefault(sname, {"database": db, "schema": schema, "tables": set()})
         s["tables"].add(table)
         if (sname, table) not in self.staging:
-            base = f"stg_{sname}__{sqlx.snake(table)}"
+            base = sqlx.short_name(f"stg_{sname}__{sqlx.snake(table)}")
             name, i = base, 2
             while name in self.staging.values():
                 name, i = f"{base}_{i}", i + 1
@@ -450,7 +547,7 @@ class Generator:
                 w = self.by_table.get(sqlx.table_id(cat, tname))
                 if w is not None and w.model != me:
                     self.required[w.model] |= cols
-        except Exception:
+        except sqlx.SQL_ERRORS:
             tree = sql
         out, n, params = sqlx.to_dbt_sql(tree, lambda t: self.resolve(sqlx.table_id(cat, t), me), self.dialect, param_prefix=me)
         notes += n
@@ -511,18 +608,18 @@ class Generator:
             self.models.append(m)
         # rejected-row exports become warn-level singular tests
         for pkg in self.pk.values():
-            for t in pkg.tasks:
+            for t in pkg.running_tasks:
                 if not t.dataflow:
                     continue
                 for c in t.dataflow.components.values():
                     if c.kind == "file_destination" and is_reject_path(t.dataflow, c):
                         for a, o in t.dataflow.upstream(c.ref):
-                            base = "assert_no_" + sqlx.snake(f"{t.name} {o}")
+                            base = sqlx.short_name("assert_no_" + sqlx.snake(f"{t.name} {o}"))
                             name, i = base, 2
                             while name in {x[0] for x in self.tests}:  # two packages can share a task name
                                 name, i = f"{base}_{i}", i + 1
-                            ctes, last, _c, _n, _t, _r, _e = self.build_flow(pkg, t, a, o, name)
-                            self.tests.append((name, pkg.name, t.name, c.name, ctes, last))
+                            ctes, last, _c, notes, _t, _r, _e = self.build_flow(pkg, t, a, o, name)
+                            self.tests.append((name, pkg.name, t.name, c.name, ctes, last, notes))
         self._flag_shared_tables()
         self._flag_unclassified_leaves()
         self._break_cycles()
@@ -585,28 +682,25 @@ class Generator:
 
     def _sql_model(self, m, w, cat):
         s = w.stmt
-        notes, key = [], []
+        notes, key, manual = [], [], []
         if w.kind == "merge":
-            using = s.args["using"]
-            sel = using.this if isinstance(using, exp.Subquery) else exp.select("*").from_(using)
-            tgt_alias = s.this.alias_or_name
-            for eq in s.args["on"].find_all(exp.EQ):
-                for side in (eq.left, eq.right):
-                    if isinstance(side, exp.Column) and side.table == tgt_alias:
-                        key.append(side.name)
-            key = list(dict.fromkeys(key))
+            sel, key = self._merge_select(s, notes, manual)
             m.config = {"materialized": "incremental", "unique_key": key or None}
-            notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
         elif w.kind == "select_into":
             sel = s.copy()
             sel.set("into", None)
             notes.append("SELECT ... INTO became a full-rebuild table: the original statement created the table each time it ran")
         else:
             sel = s.expression.copy()
+            if s.args.get("with_") is not None and sel.args.get("with_") is None:
+                sel.set("with_", s.args["with_"].copy())  # the CTEs written in front of the INSERT belong to its query
             tcols = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else []
             first = sel if isinstance(sel, exp.Select) else sel.find(exp.Select)
             if tcols and len(tcols) == len(first.expressions):
-                first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols)])
+                first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols, strict=True)])
+            elif not tcols:
+                notes.append("the INSERT names no columns and fills the table by position: the model has the query's column names; "
+                             "check them against the table")
             # insert-only-new-keys pattern: NOT EXISTS (select .. from <target> where target.k = src.k)
             where = first.args.get("where")
             tgt_name = sqlx.TableId.parse(w.table).in_catalog
@@ -616,10 +710,10 @@ class Generator:
                 for p in parts:
                     ex = p.this if isinstance(p, exp.Not) and isinstance(p.this, exp.Exists) else None
                     sub_t = ex.this.find(exp.Table) if ex is not None else None
-                    if sub_t is not None and f"{sub_t.db or 'dbo'}.{sub_t.name}" == tgt_name:
-                        alias = sub_t.alias or sub_t.name
-                        key += [c.name for eq in ex.this.find_all(exp.EQ) for c in (eq.left, eq.right) if isinstance(c, exp.Column) and c.table == alias]
-                    else:
+                    found = self._new_key_columns(ex.this, sub_t) if sub_t is not None and f"{sub_t.db or 'dbo'}.{sub_t.name}" == tgt_name else None
+                    if found:
+                        key += found
+                    else:  # not the pattern, or a narrower rule ("no current row for this key"): the condition stays
                         keep.append(p)
                 if key:
                     first.set("where", exp.Where(this=exp.and_(*keep)) if keep else None)
@@ -628,7 +722,14 @@ class Generator:
                                  "note that dbt will also update existing keys unless merge_update_columns is restricted")
             if not key:
                 notes.append("INSERT ... SELECT became a full-rebuild table; confirm the original was not appending history")
+        for table in sel.find_all(exp.Table):
+            if sqlx._is_temp(table):
+                manual.append(f"reads temporary table #{table.name}, which another statement of the task fills: fold that statement into this model")
+            elif not table.name:  # a table-valued function: its body is not in the package
+                manual.append(f"reads the result of function {' '.join(table.this.sql('tsql').split())[:60]}, which is not in the package: replace it with a model")
         sql, tree = self.conv(sel, cat, w.model, notes)
+        if self.conv_failed:
+            manual.append("the statement could not be converted: the SQL below is the original")
         # What the select says about a column, then what is known about the table it loads: the old side of
         # a reconciliation reads that table, so its own column types decide how a column is compared.
         col_types = reconcile.infer_select_classes(sel, cat, self.known_classes())
@@ -637,7 +738,84 @@ class Generator:
         m.col_types = col_types
         if len(key) == 1:
             m.tests += [(key[0], "unique"), (key[0], "not_null")]
-        m.ctes, m.last, m.cols, m.notes, m.rank, m.key = [("final", sql)], "final", sqlx.select_columns(tree), notes, 1, key
+        notes += list(dict.fromkeys(manual))
+        m.ctes, m.last, m.cols, m.notes, m.rank, m.key = [("final", sql)], "final", sqlx.select_columns(tree), notes, 2 if manual else 1, key
+
+    @staticmethod
+    def _new_key_columns(subquery, target):
+        """Columns of the target that a NOT EXISTS subquery compares with the incoming row, when that is all it does.
+
+        Returns None when the subquery has any other condition: then it is not "this key is not in
+        the table yet" but a narrower rule, which must stay in the query.
+        """
+        where = subquery.args.get("where")
+        if where is None:
+            return None
+        alias, columns = target.alias or target.name, []
+        for condition in (list(where.this.flatten()) if isinstance(where.this, exp.And) else [where.this]):
+            sides = (condition.left, condition.right) if isinstance(condition, exp.EQ) else ()
+            if len(sides) != 2 or not all(isinstance(side, exp.Column) for side in sides):
+                return None
+            mine = [side for side in sides if side.table == alias]
+            if len(mine) != 1:
+                return None
+            columns.append(mine[0].name)
+        return columns
+
+    def _merge_select(self, s, notes, manual):
+        """(select for the model, key columns) of a MERGE.
+
+        The model is built from the INSERT branch: its expressions over the USING source, named as
+        the target columns. Whatever else the statement does (an UPDATE that sets other values, a
+        condition on a branch, a DELETE of rows missing from the source) is listed, and makes the
+        model manual work when it changes which rows or values the table ends up with.
+        """
+        using = s.args["using"]
+        target, source = s.this.alias_or_name, using.alias_or_name
+        key = list(dict.fromkeys(side.name for eq in s.args["on"].find_all(exp.EQ) for side in (eq.left, eq.right)
+                                 if isinstance(side, exp.Column) and side.table == target))
+        whens = list(s.args["whens"].expressions) if s.args.get("whens") is not None else []
+        insert = next((w.args["then"] for w in whens if isinstance(w.args.get("then"), exp.Insert) and not w.args.get("matched")), None)
+        columns = [c.name for c in insert.this.expressions] if insert is not None and insert.this is not None else []
+        values = list(insert.expression.expressions) if insert is not None and insert.expression is not None else []
+        if columns and len(columns) == len(values):
+            inner = using.this if isinstance(using, exp.Subquery) and isinstance(using.this, exp.Select) else None
+            made = {e.alias_or_name.lower(): e for e in inner.expressions} if inner is not None and not any(e.is_star for e in inner.expressions) else {}
+            if made and all(isinstance(value, exp.Column) and value.table == source and value.name.lower() in made for value in values):
+                # every inserted value is a column of the USING query as it is: the model is that query under the target's names
+                sel = inner.copy()
+                sel.set("expressions", [exp.alias_(made[value.name.lower()].unalias().copy(), column) for value, column in zip(values, columns, strict=True)])
+            else:
+                source_table = using.copy()
+                if not source_table.alias:
+                    source_table.set("alias", exp.TableAlias(this=exp.to_identifier(source)))
+                sel = exp.select(*[exp.alias_(value.copy(), column) for value, column in zip(values, columns, strict=True)]).from_(source_table)
+            inserted = {column.lower(): value.sql("tsql") for column, value in zip(columns, values, strict=True)}
+        else:
+            sel = using.this.copy() if isinstance(using, exp.Subquery) else exp.select("*").from_(using.copy())
+            inserted = None
+            manual.append("the MERGE has no INSERT branch with a column list: the model is its USING query as written; write the select by hand")
+        notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
+        for when in whens:
+            then, condition = when.args.get("then"), when.args.get("condition")
+            if isinstance(then, exp.Update):
+                different = [eq.this.name for eq in then.expressions if isinstance(eq, exp.EQ)
+                             and inserted is not None and inserted.get(eq.this.name.lower()) != eq.expression.sql("tsql")]
+                updated = {eq.this.name.lower() for eq in then.expressions if isinstance(eq, exp.EQ)} | {k.lower() for k in key}
+                never = [column for column in columns if inserted is not None and column.lower() not in updated]
+                if different:
+                    manual.append(f"the UPDATE branch sets {', '.join(different)} to something else than the INSERT branch does: the model uses the INSERT values")
+                if never:
+                    notes.append(f"the UPDATE branch leaves {', '.join(never)} as first inserted; the model overwrites them on every run unless merge_update_columns is set")
+            elif not isinstance(then, exp.Insert):  # DELETE
+                manual.append("the MERGE deletes rows" + (" that are missing from the source" if when.args.get("source") else "")
+                              + ": an incremental model does not delete; decide how removed rows leave the table")
+            if condition is not None:
+                manual.append(f"a branch only applies when {' '.join(condition.sql('tsql').split())[:80]}: the model applies it to every row")
+        missing = [k for k in key if inserted is not None and k.lower() not in inserted]
+        if missing:
+            manual.append(f"the join key {', '.join(missing)} is not among the inserted columns, so the model has no such column: choose the unique_key by hand")
+        return sel, key
 
     def _fill_gaps(self):
         """Columns that other models read from this model but its flow never produces
@@ -651,12 +829,16 @@ class Generator:
             key = m.key
             for c in missing:
                 if re.search(r"(key|_sk|_id)$", c, flags=re.I) and key:
-                    cast = " || '|' || ".join(f"cast({k} as varchar)" for k in key)
-                    expr = sqlglot.transpile(f"md5({cast})", read="postgres", write=self.dialect)[0]
-                    m.gap_cols.append(f"{expr} as {c}")
+                    # The key columns are quoted while the expression is built, then written as the target needs them:
+                    # a key called "Customer No" or "Order" must not break the expression.
+                    cast = " || '|' || ".join(f"cast({exp.to_identifier(k, quoted=True).sql('postgres')} as text)" for k in key)
+                    tree = sqlglot.parse_one(f"md5({cast})", read="postgres")
+                    for identifier in tree.find_all(exp.Identifier):
+                        identifier.set("quoted", not sqlx.is_plain_identifier(identifier.this, self.dialect))
+                    m.gap_cols.append(f"{tree.sql(dialect=self.dialect)} as {self.q(c)}")
                     m.notes.append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
                 elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m.extras:
-                    m.gap_cols.append(f"1 as {c}")
+                    m.gap_cols.append(f"1 as {self.q(c)}")
                     m.notes.append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
                 else:
                     m.notes.append(f"column {c} is read by other models but not produced here: add it by hand")
@@ -670,33 +852,35 @@ class Generator:
         head = [f"-- Generated by etl-modernizer from SSIS package {m.package}, task \"{m.task}\".",
                 f"-- Replaces the load of {m.table}.", f"-- Status: {STATUS[m.rank]}"]
         head += [f"-- TODO {n}" for n in m.notes]
+        head = [safetext.comment(line) for line in head]  # names and notes hold text from the package
         body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m.ctes)
         if m.final_cols:
             sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m.final_cols]
             final = "select\n" + ind(",\n".join(sel + m.gap_cols))
         else:
             final = "select *" if not m.gap_cols else "select\n    *,\n" + ind(",\n".join(m.gap_cols))
-        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m.last}\n"
+        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + safetext.body(body + f"\n\n{final}\nfrom {m.last}\n")
 
     def render_notes(self):
         """The text of MIGRATION_NOTES.md."""
         lines = ["# Migration notes", "", f"Target dialect: `{self.dialect}`. Every model is a draft: read the status and TODOs before trusting it.", ""]
         for m in sorted(self.models, key=lambda x: -x.rank):
-            lines += [f"## {m.name} ({STATUS[m.rank]})", "", f"From `{m.package}` / `{m.task}`, replaces `{m.table}`.", ""]
-            lines += [f"- {n}" for n in m.notes] or ["- no open points"]
+            lines += [f"## {m.name} ({STATUS[m.rank]})", "", safetext.one_line(f"From `{m.package}` / `{m.task}`, replaces `{m.table}`."), ""]
+            lines += [f"- {safetext.one_line(n)}" for n in m.notes] or ["- no open points"]
             lines.append("")
         if self.vars:
             lines += ["## dbt vars to set", "", "SSIS parameters became these vars. Each defaults to null until it is set (`--vars` or `dbt_project.yml`).", ""]
             lines += [f"- `{v}`" for v in sorted(self.vars)] + [""]
         outside = [i for i in self.result["items"] if i["mode"] in ("manual", "ingest", "orchestration") and not i["kind"].startswith(("script_component", "oledb"))]
         lines += ["## Work that does not become a dbt model", ""]
-        lines += [f"- `{i['package']}` / `{i['task']}`: {i['note']}" for i in outside]
+        lines += [safetext.one_line(f"- `{i['package']}` / `{i['task']}`: {i['note']}") for i in outside]
         return "\n".join(lines) + "\n"
 
     def render(self):
         """Every file of the generated project: {path relative to the project, with forward slashes: text}."""
         def yaml_dump(data):
-            return yaml.safe_dump(data, sort_keys=False, width=120, allow_unicode=True)
+            # The generator writes no Jinja into YAML, so every delimiter in it is text from a package.
+            return safetext.literal(yaml.safe_dump(data, sort_keys=False, width=120, allow_unicode=True))
 
         files = {"dbt_project.yml": yaml_dump({
             "name": "modernized", "version": "0.1.0", "config-version": 2, "profile": "modernized",
@@ -720,9 +904,9 @@ class Generator:
         for (sname, table), name in sorted(self.staging.items(), key=lambda kv: kv[1]):
             where = ".".join(x for x in (self.sources[sname]["database"], self.sources[sname]["schema"], table) if x)
             files[f"models/staging/{sname}/{name}.sql"] = (
-                f"-- Generated by etl-modernizer: staging model of source table {where}.\n"
+                safetext.comment(f"-- Generated by etl-modernizer: staging model of source table {where}.") + "\n"
                 "-- Rename and type its columns here. Joins, filters and business rules belong in intermediate models.\n\n"
-                f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
+                f"select *\nfrom {{{{ source({safetext.jinja_string(sname)}, {safetext.jinja_string(table)}) }}}}\n")
             by_folder[f"staging/{sname}"].append({"name": name, "description": f"Staging model of source table {where}: one row per source row, no logic."})
         for m in self.models:
             files[f"models/{m.folder}/{m.name}.sql"] = self.render_model(m)
@@ -739,14 +923,16 @@ class Generator:
         for model, scd in self.snapshots:
             check = scd["type2"] or "all"
             files[f"snapshots/{model}_snapshot.sql"] = (
-                f"{{% snapshot {model}_snapshot %}}\n{{{{ config(target_schema='snapshots', unique_key={scd['key'][0]!r}, strategy='check', check_cols={check!r}) }}}}\n\n"
-                f"-- Type 2 history for {model}. SSIS tracked history on: {', '.join(scd['type2']) or 'n/a'}; overwrote: {', '.join(scd['type1']) or 'n/a'}.\n"
+                f"{{% snapshot {model}_snapshot %}}\n{{{{ config(target_schema='snapshots', unique_key={(scd['key'][0] if len(scd['key']) == 1 else scd['key'])!r}, strategy='check', check_cols={check!r}) }}}}\n\n"
+                + safetext.comment(f"-- Type 2 history for {model}. SSIS tracked history on: {', '.join(scd['type2']) or 'n/a'}; overwrote: {', '.join(scd['type1']) or 'n/a'}.") + "\n"
                 f"select * from {{{{ ref('{model}') }}}}\n\n{{% endsnapshot %}}\n")
-        for name, pkg, task, comp, ctes, last in self.tests:
+        for name, pkg, task, comp, ctes, last, notes in self.tests:
             body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in ctes)
             files[f"tests/{name}.sql"] = (
-                "{{ config(severity='warn') }}\n\n" + f"-- SSIS package {pkg}, task \"{task}\" wrote these rows to the file destination '{comp}'.\n"
-                "-- In dbt they surface as a warning instead of a file nobody reads.\n\n" + body + f"\n\nselect *\nfrom {last}\n")
+                "{{ config(severity='warn') }}\n\n"
+                + safetext.comment(f"-- SSIS package {pkg}, task \"{task}\" wrote these rows to the file destination '{comp}'.") + "\n"
+                "-- In dbt they surface as a warning instead of a file nobody reads.\n"
+                + "".join(safetext.comment(f"-- TODO {note}") + "\n" for note in notes) + "\n" + safetext.body(body + f"\n\nselect *\nfrom {last}\n"))
         files["MIGRATION_NOTES.md"] = self.render_notes()
         return files
 

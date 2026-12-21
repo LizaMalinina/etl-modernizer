@@ -5,7 +5,16 @@ from pathlib import Path
 import pytest
 
 import modernizer
-from modernizer.dtsx import Component, Conversion, Derivation, DimensionRoles, Lookup, Output, column_facts, parse_folder
+from modernizer.dtsx import (
+    Component,
+    Conversion,
+    Derivation,
+    DimensionRoles,
+    Lookup,
+    Output,
+    column_facts,
+    parse_folder,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 # Property names of the SSIS package format, and the two keys the parser adds to an input column.
@@ -14,7 +23,8 @@ PROPERTY_NAMES = [
     "Expression", "FriendlyExpression", "JoinToReferenceColumn", "CopyFromReferenceColumn", "NoMatchBehavior", "JoinType",
     "NumKeyColumns", "TreatNullsAsEqual", "cachedSortKeyPosition", "sortKeyPosition", "ColumnType", "AggregationType", "AggregationColumnId", "SourceInputColumnLineageID", "OutputColumnLineageID",
     "InputColumnID", "SortColumnId", "CustomLineageID", "CacheColumnName", "ReferenceTableName", "RefTermTable", "RefTermColumn",
-    "UserComponentTypeName", "usageType", "externalColumn",
+    "UserComponentTypeName", "usageType", "externalColumn", "EliminateDuplicates", "NewSortKeyPosition", "EvaluationOrder", "isErrorOut",
+    "Disabled",
 ]
 
 

@@ -1,11 +1,20 @@
 """Column-level lineage: real packages (tests/fixtures/real), then small flows and statements built by hand."""
+import itertools
 from pathlib import Path
 
 import pytest
 
 from modernizer import collineage
 from modernizer.cli import main
-from modernizer.dtsx import Component, Connection, DataFlow, Output, Package, Task, parse_folder
+from modernizer.dtsx import (
+    Component,
+    Connection,
+    DataFlow,
+    Output,
+    Package,
+    Task,
+    parse_folder,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 REAL = ROOT / "tests" / "fixtures" / "real"
@@ -274,7 +283,7 @@ def destination(*columns):
 
 
 def flow_rows(*components, edges=None):
-    edges = edges or [(a.ref, "Out", b.ref) for a, b in zip(components, components[1:])]  # a straight line by default
+    edges = edges or [(a.ref, "Out", b.ref) for a, b in itertools.pairwise(components)]  # a straight line by default
     df = DataFlow(components={c.ref: c for c in components}, edges=edges)
     pkg = Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Flow", "dataflow", "", dataflow=df)], [])
     return {r["target_column"]: r for r in collineage.column_lineage([pkg])}
