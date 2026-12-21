@@ -14,12 +14,20 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import sqlglot
 from sqlglot import exp
 
 from . import sqlx
 from .assess import catalog_of, comp_tables
+from .dtsx import Package
+
+if TYPE_CHECKING:
+    from .dbtgen import Generator
+
+# The columns of the tables the packages read: 'catalog.schema.table' in lower case -> {column: DuckDB type, or "" when no type is stated}.
+SourceColumns = dict[str, dict[str, str]]
 
 DUCKDB_TYPES = {
     "i1": "smallint", "i2": "smallint", "i4": "integer", "i8": "bigint", "ui1": "smallint", "ui2": "integer", "ui4": "bigint", "ui8": "bigint",
@@ -29,7 +37,7 @@ DUCKDB_TYPES = {
 }
 
 
-def _add(cols, table, name, dtype=""):
+def _add(cols: SourceColumns, table: str, name: str, dtype: str = "") -> None:
     """Record a column of a table; a known type wins over an unknown one."""
     if not name or name == "*":
         return
@@ -39,7 +47,7 @@ def _add(cols, table, name, dtype=""):
         known[key] = DUCKDB_TYPES.get(dtype, "") if dtype else ""
 
 
-def _from_query(cols, cat, sql, typed=None):
+def _from_query(cols: SourceColumns, cat: str, sql: str, typed: dict[str, str] | None = None) -> None:
     """Columns a query reads, per table. typed: {output column name: SSIS type} of the component, if known."""
     typed = {k.lower(): v for k, v in (typed or {}).items()}
     try:
@@ -56,9 +64,9 @@ def _from_query(cols, cat, sql, typed=None):
                 _add(cols, sqlx.table_id(cat, table), n, dt)
 
 
-def source_columns(packages):
+def source_columns(packages: list[Package]) -> SourceColumns:
     """{'catalog.schema.table' (lower case): {column: duckdb type or ''}} for everything the packages read."""
-    cols = {}
+    cols: SourceColumns = {}
     for pkg in packages:
         for t in pkg.running_tasks:
             if t.kind == "sql" and t.sql:
@@ -89,11 +97,11 @@ def source_columns(packages):
     return cols
 
 
-def _ident(name):
+def _ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def create(gen, packages, folder):
+def create(gen: Generator, packages: list[Package], folder: str | Path) -> tuple[str, int]:
     """Create the stand-in databases for a generated project and return the dbt profile text.
 
     One DuckDB file per source catalog, attached under the catalog's name, as in the demo.
@@ -104,7 +112,7 @@ def create(gen, packages, folder):
     folder.mkdir(parents=True, exist_ok=True)
     cols = source_columns(packages)
     untyped = 0
-    by_db = {}
+    by_db: dict[str, list[tuple[str, str, str | None]]] = {}
     for s in gen.sources.values():
         for table in s["tables"]:
             by_db.setdefault(s["database"] or "dev", []).append((s["schema"], table, s["database"]))

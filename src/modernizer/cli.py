@@ -5,9 +5,11 @@ import argparse
 import json
 import shutil
 import sys
+from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any, NoReturn
 
 import yaml
 
@@ -21,13 +23,13 @@ TARGETS = ["fabric", "tsql", "snowflake", "databricks", "bigquery", "postgres", 
 # Exit codes: 0 done; 1 the answer is "no" (reconcile-diff found differences); 2 the command could not be run as given.
 
 
-def fail(message):
+def fail(message: str) -> NoReturn:
     """Stop with a message about what the user gave the command, not with a traceback."""
     print(f"modernizer: {message}", file=sys.stderr)
     raise SystemExit(2)
 
 
-def existing(path, what, folder=False):
+def existing(path: str | Path, what: str, folder: bool = False) -> Path:
     """The path, or a clean stop when it does not exist. An option that names nothing must not pass for an empty result."""
     path = Path(path)
     if not (path.is_dir() if folder else path.exists()):
@@ -35,7 +37,7 @@ def existing(path, what, folder=False):
     return path
 
 
-def read_yaml(path, what):
+def read_yaml(path: str | Path, what: str) -> dict[str, Any]:
     """A YAML file that holds a mapping; a clean stop when it is missing, unreadable or something else."""
     try:
         data = yaml.safe_load(existing(path, what).read_text(encoding="utf-8"))
@@ -46,7 +48,7 @@ def read_yaml(path, what):
     return data or {}
 
 
-def read_effort(path):
+def read_effort(path: str | Path) -> dict[str, Any]:
     """The effort assumptions from a file. An unknown setting is refused: a misspelt one would silently change nothing."""
     effort = read_yaml(path, "effort file")
     unknown = sorted(set(effort) - set(DEFAULT_EFFORT))
@@ -60,7 +62,7 @@ def read_effort(path):
     return effort
 
 
-def cmd_assess(a):
+def cmd_assess(a: argparse.Namespace) -> None:
     existing(a.folder, "SSIS folder or package")
     packages = parse_folder(a.folder)
     if not packages:
@@ -103,7 +105,7 @@ def cmd_assess(a):
     crypto.write_csv(rows, out / "crypto_inventory.csv")
     (out / "lineage.mmd").write_text(mermaid(result["edges"]) + "\n", encoding="utf-8")
     (out / "report.html").write_text(render(result, gen, rows, a.target, a.title), encoding="utf-8")
-    dump = {k: result[k] for k in ("totals", "packages", "items", "edges", "waves", "orchestrators", "hotspots", "effort")}
+    dump: dict[str, Any] = {k: result[k] for k in ("totals", "packages", "items", "edges", "waves", "orchestrators", "hotspots", "effort")}
     dump["models"] = [{k: getattr(m, k) for k in ("name", "folder", "package", "task", "table", "rank", "notes")} for m in gen.models]
     dump["crypto"] = rows
     dump["column_lineage"] = {"summary": col, "columns": col_rows}
@@ -121,7 +123,7 @@ def cmd_assess(a):
     print(f"report: {out / 'report.html'}")
 
 
-def cmd_crypto(a):
+def cmd_crypto(a: argparse.Namespace) -> None:
     lifetimes = read_yaml(a.data_lifetime, "data lifetime file") if a.data_lifetime else {}
     endpoints = read_yaml(a.endpoints, "endpoints file").get("endpoints", []) if a.endpoints else []
     packages = parse_folder(existing(a.ssis, "SSIS folder or package")) if a.ssis else []
@@ -134,7 +136,7 @@ def cmd_crypto(a):
     print(f"wrote {a.out}")
 
 
-def cmd_reconcile_diff(a):
+def cmd_reconcile_diff(a: argparse.Namespace) -> None:
     try:
         tolerance = Decimal(a.tolerance)
     except InvalidOperation:
@@ -147,14 +149,14 @@ def cmd_reconcile_diff(a):
         if "row_count" not in result:  # an empty or unreadable file must not look like a match
             fail(f"{path}: no row_count check found in the {side} result; expected two columns, check_name and check_value")
     diffs = reconcile.diff(old, new, tolerance)
-    for check, old, new in diffs:
-        print(f"DIFF {check}: old={old} new={new}")
+    for check, was, now in diffs:
+        print(f"DIFF {check}: old={was} new={now}")
     print(f"{len(diffs)} difference(s)")
     if diffs:
         raise SystemExit(1)
 
 
-def cmd_reconcile_queries(a):
+def cmd_reconcile_queries(a: argparse.Namespace) -> None:
     try:
         cols = reconcile.parse_columns(a.columns)
     except ValueError as error:
@@ -166,7 +168,7 @@ def cmd_reconcile_queries(a):
     print(f"wrote {out / 'old.sql'} (T-SQL, {a.old_table}) and {out / 'new.sql'} ({a.target}, {a.new_table}); {len(cols)} columns")
 
 
-def cmd_column_impact(a):
+def cmd_column_impact(a: argparse.Namespace) -> None:
     rows = collineage.column_lineage(parse_folder(existing(a.folder, "SSIS folder or package")))
     certain, possible = collineage.impact(rows, a.column)
     if not collineage.is_known_column(rows, a.column):
@@ -183,7 +185,7 @@ def cmd_column_impact(a):
         print(f"{untraced} target column(s) in these packages are not fully traced and could also depend on it.")
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="modernizer", description="Assess an SSIS estate and draft its dbt replacement.")
     ap.add_argument("--version", action="version", version=f"modernizer {version('etl-modernizer')}")
     sub = ap.add_subparsers(dest="cmd", required=True)

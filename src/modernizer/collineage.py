@@ -28,14 +28,18 @@ from __future__ import annotations
 import csv
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TypedDict, cast
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.lineage import lineage
+from sqlglot.lineage import Node, lineage
 
 from . import safetext, sqlx
 from .assess import catalog_of, comp_tables, dest_table, upstream_components
+from .dtsx import ColumnFacts, Component, DataFlow, Package, Task
 
 REF = re.compile(r"#\{([^}]+)\}")
 OPAQUE = {"script_component": "script component", "custom_component": "custom component", "oledb_command": "OLE DB command",
@@ -50,15 +54,15 @@ SSIS_LITERAL = re.compile(r'^\s*(?:\(\s*DT_\w+(?:\s*,\s*\d+)*\s*\)\s*)*(?:-?\d+(
 @dataclass
 class Trace:
     """What is known about one pipeline column."""
-    sources: set = field(default_factory=set)
-    possible: set = field(default_factory=set)
-    via: list = field(default_factory=list)
-    hints: list = field(default_factory=list)  # why something is only possible
-    notes: list = field(default_factory=list)  # why something is unknown
-    values: list = field(default_factory=list)  # (text, is a literal): expressions that read no column
+    sources: set[str] = field(default_factory=set)
+    possible: set[str] = field(default_factory=set)
+    via: list[str] = field(default_factory=list)
+    hints: list[str] = field(default_factory=list)  # why something is only possible
+    notes: list[str] = field(default_factory=list)  # why something is unknown
+    values: list[tuple[str, bool]] = field(default_factory=list)  # (text, is a literal): expressions that read no column
     computed: bool = False  # somewhere on the way the value is the result of an expression, not a column taken as it is
 
-    def add(self, other):
+    def add(self, other: Trace) -> Trace:
         self.sources |= other.sources
         self.possible |= other.possible
         self.computed = self.computed or other.computed
@@ -67,22 +71,22 @@ class Trace:
             mine += [x for x in getattr(other, name) if x not in mine]
         return self
 
-    def demoted(self, hint):
+    def demoted(self, hint: str) -> Trace:
         """The same columns, but only as candidates: something in between may not use all of them."""
         return Trace(possible=self.sources | self.possible, via=list(self.via), hints=[hint] + [h for h in self.hints if h != hint],
                      notes=list(self.notes), computed=self.computed)
 
 
-def _unescape(text):
+def _unescape(text: str) -> str:
     """SSIS writes '[' as _x005B_ in some properties."""
     return re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text or "")
 
 
-def _one_line(text):
+def _one_line(text: object) -> str:
     return " ".join(str(text).split())
 
 
-def named_columns(expression):
+def named_columns(expression: str) -> list[str]:
     """Column names an SSIS expression refers to by name, in order of appearance.
 
     String literals, variables, type casts and function names are not columns.
@@ -102,7 +106,7 @@ def named_columns(expression):
     return names
 
 
-def _sql_value(expression):
+def _sql_value(expression: exp.Expr) -> tuple[str, bool]:
     """(text, is a literal) of a SQL expression that reads no column."""
     inner = expression
     while isinstance(inner, (exp.Paren, exp.Cast, exp.Neg)):
@@ -110,7 +114,7 @@ def _sql_value(expression):
     return _one_line(expression.sql("tsql")), isinstance(inner, (exp.Literal, exp.Null, exp.Boolean))
 
 
-def _direct_tables(select):
+def _direct_tables(select: exp.Expr) -> list[exp.Table] | None:
     """The tables a SELECT reads, if it reads nothing but named tables; otherwise None."""
     if not isinstance(select, exp.Select) or select.args.get("with_") is not None:
         return None
@@ -121,17 +125,17 @@ def _direct_tables(select):
     return sources
 
 
-def _table_name(catalog, table):
+def _table_name(catalog: str, table: exp.Table) -> str:
     """catalog.schema.table; a three-part name in the query wins over the connection's catalog."""
     return f"{table.catalog or catalog}.{table.db or 'dbo'}.{table.name}"
 
 
-def _reference_table(catalog, raw):
+def _reference_table(catalog: str, raw: str) -> str:
     """A table named in a component property: [db].[schema].[table], [schema].[table] or [table]."""
     return sqlx.table_id(catalog, sqlx.written_name(raw))
 
 
-def tree_column_trace(tree, column, catalog, what):
+def tree_column_trace(tree: exp.Expr, column: str, catalog: str, what: str) -> Trace:
     """What a result column of a parsed query is made from.
 
     Certain when the query itself ties the column to a table. A column that is
@@ -139,7 +143,7 @@ def tree_column_trace(tree, column, catalog, what):
     those are candidates, never sources. An expression that reads no column is
     reported with its text.
     """
-    spelling = {}  # the tracer lower-cases names; give them back the spelling used in the query
+    spelling: dict[str, str] = {}  # the tracer lower-cases names; give them back the spelling used in the query
     for t in tree.find_all(exp.Table):
         spelling.update({part.lower(): part for part in (t.name, t.db, t.catalog) if part})
     spelling.update({c.name.lower(): c.name for c in tree.find_all(exp.Column)})
@@ -147,17 +151,17 @@ def tree_column_trace(tree, column, catalog, what):
     direct = _direct_tables(tree)
     out = Trace()
 
-    def as_written(name):
+    def as_written(name: str) -> str:
         return spelling.get(name.lower(), name)
 
-    def table_of(table):
+    def table_of(table: exp.Table) -> str | None:
         """The table as the query writes it, or None for a temporary table."""
         if sqlx._is_temp(table):
             out.notes.append(f"{what}: reads temporary table {table.name}, which is filled elsewhere")
             return None
         return f"{as_written(table.catalog) if table.catalog else catalog}.{as_written(table.db) if table.db else 'dbo'}.{as_written(table.name)}"
 
-    def unqualified(name):
+    def unqualified(name: str) -> None:
         """A column the query does not tie to one table."""
         tables = sorted({t for t in map(table_of, direct or []) if t})
         if direct is None:
@@ -168,8 +172,9 @@ def tree_column_trace(tree, column, catalog, what):
             out.possible.update(f"{t}.{name}" for t in tables)
             out.hints.append(f"{what}: the query does not say which of its {len(direct)} tables column {name} comes from; {VERIFY}")
 
+    root: Node | None
     try:
-        root = lineage(column, tree.copy(), schema=None, dialect="tsql")
+        root = lineage(column, tree.copy(), schema=None, dialect="tsql")  # type: ignore[call-overload]  # sqlglot takes None for "no schema"; its signature does not say so
     except sqlx.SQL_ERRORS:
         root = None
     if root is None:
@@ -213,7 +218,7 @@ def tree_column_trace(tree, column, catalog, what):
     return out
 
 
-def query_column_trace(sql, column, catalog, what="query"):
+def query_column_trace(sql: str, column: str, catalog: str, what: str = "query") -> Trace:
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
     except sqlx.SQL_ERRORS:
@@ -221,15 +226,18 @@ def query_column_trace(sql, column, catalog, what="query"):
     return tree_column_trace(tree, column, catalog, what)
 
 
+_Seen = frozenset[tuple[str, str]]  # the (lineage id, ref of the reading component) pairs on the way to the column being traced
+
+
 class FlowTracer:
     """Traces the columns of one data flow."""
 
-    def __init__(self, pkg, task):
-        self.pkg, self.task, self.df = pkg, task, task.dataflow
-        self.producer = {}  # lineage id -> (component, output name, column name, external name)
-        self.input_lineage = {}  # input column refId -> lineage id
-        self.replacements = {}  # lineage id -> [(component, column name, ColumnFacts)]: replaced in place
-        self._before = {}  # component ref -> refs of everything upstream of it
+    def __init__(self, pkg: Package, task: Task) -> None:
+        self.pkg, self.task, self.df = pkg, task, cast(DataFlow, task.dataflow)  # a tracer is made for a task that has a data flow
+        self.producer: dict[str, tuple[Component, str, str, str]] = {}  # lineage id -> (component, output name, column name, external name)
+        self.input_lineage: dict[str, str] = {}  # input column refId -> lineage id
+        self.replacements: dict[str, list[tuple[Component, str, ColumnFacts]]] = {}  # lineage id -> [(component, column name, ColumnFacts)]: replaced in place
+        self._before: dict[str, set[str]] = {}  # component ref -> refs of everything upstream of it
         for c in self.df.components.values():
             for lid, (output, name, external) in c.out_ids.items():
                 self.producer[lid] = (c, output, name, external)
@@ -240,12 +248,12 @@ class FlowTracer:
                         or (c.kind in OPAQUE and facts.read_write)):
                     self.replacements.setdefault(lid, []).append((c, name, facts))
 
-    def upstream(self, ref):
+    def upstream(self, ref: str) -> set[str]:
         if ref not in self._before:
             self._before[ref] = set(upstream_components(self.df, ref)) - {ref}
         return self._before[ref]
 
-    def trace(self, lid, reader, seen=frozenset()):
+    def trace(self, lid: str, reader: str, seen: _Seen = frozenset()) -> Trace:
         """What the column with this id holds where the component `reader` reads it."""
         if (lid, reader) in seen:
             return Trace(notes=[f"column refers back to itself: {lid[-60:]}"])
@@ -291,14 +299,14 @@ class FlowTracer:
             return Trace(via=[comp.name], values=[(f"count of rows in '{comp.name}'", False)])
         return Trace(via=[comp.name], notes=[f"this tool does not read how '{comp.name}' ({comp.kind.replace('_', ' ')}) makes this column"])
 
-    def _combine(self, refs, reader, seen, via=True):
+    def _combine(self, refs: list[str], reader: Component, seen: _Seen, via: bool = True) -> Trace:
         """Everything the given columns hold where the component `reader` reads them."""
         out = Trace(via=[reader.name] if via else [])
         for ref in refs:
             out.add(self.trace(ref, reader.ref, seen))
         return out
 
-    def _from_expression(self, comp, facts, label, seen):
+    def _from_expression(self, comp: Component, facts: ColumnFacts, label: str, seen: _Seen) -> Trace:
         """A derived column expression: the columns it reads, or its text when it reads none."""
         raw, text = facts.expression, facts.text
         if not text:
@@ -319,7 +327,7 @@ class FlowTracer:
             out.notes.append(f"{label} names {', '.join(missing)}, which the component does not list as input")
         return out
 
-    def _replaced(self, lid, reader, seen):
+    def _replaced(self, lid: str, reader: str, seen: _Seen) -> Trace | None:
         """A derived column can replace a column in place: the id stays, the value changes.
 
         Returns what the last replacement upstream of `reader` computes, or None if there is none.
@@ -335,7 +343,7 @@ class FlowTracer:
             out.add(self._replacement(*writer, seen))
         return out.demoted(f"replaced in {len(writers)} places whose order the data flow does not fix; {VERIFY}")
 
-    def _replacement(self, comp, name, facts, seen):
+    def _replacement(self, comp: Component, name: str, facts: ColumnFacts, seen: _Seen) -> Trace:
         """The value a component writes over one of its input columns."""
         if comp.kind == "derived":
             return self._from_expression(comp, facts, f"the replacement of '{name}' in '{comp.name}'", seen)
@@ -345,13 +353,13 @@ class FlowTracer:
         return self._combine([read for _r, _n, read, _p in comp.in_lineage], comp, seen).demoted(
             f"'{name}' can be changed by {OPAQUE[comp.kind]} '{comp.name}', which reads these columns; {VERIFY}")
 
-    def _from_source(self, comp, external, cat):
+    def _from_source(self, comp: Component, external: str, cat: str) -> Trace:
         found = self._from_source_as_designed(comp, external, cat)
         if comp.dynamic and (found.sources or found.possible):  # only the design-time value is in the package
             return found.demoted(f"source '{comp.name}': {comp.dynamic}; {VERIFY}")
         return found
 
-    def _from_source_as_designed(self, comp, external, cat):
+    def _from_source_as_designed(self, comp: Component, external: str, cat: str) -> Trace:
         tables = comp_tables(self.pkg, comp)
         if comp.kind == "file_source" or not comp.query:
             if tables:
@@ -363,7 +371,7 @@ class FlowTracer:
             return Trace(sources={f"procedure {called_procedure(command) or '?'}.{external}"})
         return query_column_trace(command, external, cat, f"source '{comp.name}'")
 
-    def _from_lookup(self, comp, ref_column, cat):
+    def _from_lookup(self, comp: Component, ref_column: str, cat: str) -> Trace:
         if comp.kind == "fuzzy_lookup":
             table = _unescape(comp.reference_table)
             if table:
@@ -379,7 +387,7 @@ class FlowTracer:
             return Trace(sources={f"{tables[0]}.{ref_column}"}, via=[comp.name])
         return Trace(via=[comp.name], notes=[f"lookup '{comp.name}' names no reference table"])
 
-    def _from_cache(self, comp, ref_column):
+    def _from_cache(self, comp: Component, ref_column: str) -> Trace:
         """A lookup on a cache connection reads what a Cache Transform on the same connection wrote."""
         fills = []
         for task in self.pkg.running_tasks:
@@ -398,11 +406,11 @@ class FlowTracer:
             return out.demoted(f"cache connection '{comp.connection}' is filled in {len(fills)} places; {VERIFY}")
         return out
 
-    def destination_columns(self, dest):
+    def destination_columns(self, dest: Component) -> list[LineageRow]:
         """One row per mapped column of a destination component."""
         target = dest_table(self.pkg, dest) if dest.kind == "destination" else f"files.export.{sqlx.snake(dest.connection or dest.name)}"
         target = target or "(the destination names no table)"
-        where = {"package": self.pkg.name, "task": self.task.name, "component": dest.name, "target": target,
+        where: _Place = {"package": self.pkg.name, "task": self.task.name, "component": dest.name, "target": target,
                  "remark": f"target {dest.dynamic}" if dest.dynamic else ""}
         if not dest.in_lineage:  # the package records no column mapping for this destination: say so, do not skip it
             return [_row(column="*", found=Trace(notes=[f"destination '{dest.name}' records no column mapping"]), **where)]
@@ -414,7 +422,34 @@ class FlowTracer:
                 for _ref, name, lid, facts in columns if facts.external_column or not any_mapped]
 
 
-def _row(package, task, target, column, found, plain=True, component="", remark=""):
+class LineageRow(TypedDict):
+    """One column that the packages write, and what is known about where its value comes from.
+
+    Written to column_lineage.csv and, as it is, to assessment.json.
+    """
+    package: str
+    task: str
+    component: str  # "" for a column that an Execute SQL task writes
+    target_table: str  # catalog.schema.table; "" when the target is not known
+    target_column: str  # "*" for a row that stands for a whole statement or component
+    kind: str  # copied | renamed | derived | constant | generated | procedure | uncertain | partial | unresolved
+    sources: list[str]  # catalog.schema.table.column, certain
+    possible_sources: list[str]  # candidates that need manual verification
+    value: str  # the text of a value that is made from no column
+    via: list[str]  # names of the components on the way
+    note: str
+
+
+class _Place(TypedDict):
+    """The arguments of _row() that are the same for every column of one destination."""
+    package: str
+    task: str
+    component: str
+    target: str
+    remark: str
+
+
+def _row(package: str, task: str, target: str, column: str, found: Trace, plain: bool = True, component: str = "", remark: str = "") -> LineageRow:
     """A result row. The kind states how much is known; it never claims more than the trace holds."""
     real = sorted(s for s in found.sources if not s.startswith(ROUTINES))
     possible = sorted(found.possible - found.sources)
@@ -439,7 +474,7 @@ def _row(package, task, target, column, found, plain=True, component="", remark=
             "note": "; ".join(notes + ([remark] if remark else []))}
 
 
-def _with_ctes(query, statement):
+def _with_ctes(query: exp.Expr, statement: exp.Expr) -> exp.Expr:
     """The query with the WITH clause of the statement it belongs to, so that its CTEs can be followed."""
     query = query.copy()
     if statement.args.get("with_") is not None and query.args.get("with_") is None:
@@ -447,12 +482,12 @@ def _with_ctes(query, statement):
     return query
 
 
-def _untraced(pkg, task, table, note):
+def _untraced(pkg: Package, task: Task, table: str, note: str) -> list[LineageRow]:
     """One row for a whole statement or component: it is counted, and the note says why it is not traced."""
     return [_row(pkg.name, task.name, table, "*", Trace(notes=[note]))]
 
 
-def _select_rows(pkg, task, cat, table, select, names, what):
+def _select_rows(pkg: Package, task: Task, cat: str, table: str, select: exp.Expr, names: list[str], what: str) -> list[LineageRow]:
     """Rows for a query whose result columns are written, by position, to the named target columns."""
     first = select if isinstance(select, exp.Select) else select.find(exp.Select)
     if first is None or not names or len(first.expressions) != len(names) or any(e.is_star for e in first.expressions):
@@ -466,7 +501,7 @@ def _select_rows(pkg, task, cat, table, select, names, what):
             for i, name in enumerate(names)]
 
 
-def _insert_select_rows(pkg, task, cat, table, ast):
+def _insert_select_rows(pkg: Package, task: Task, cat: str, table: str, ast: exp.Insert) -> list[LineageRow]:
     select = _with_ctes(ast.expression, ast)
     if isinstance(ast.this, exp.Schema):
         return _select_rows(pkg, task, cat, table, select, [c.name for c in ast.this.expressions], "INSERT ... SELECT")
@@ -483,16 +518,16 @@ def _insert_select_rows(pkg, task, cat, table, ast):
     return rows
 
 
-def _select_into_rows(pkg, task, cat, table, ast):
+def _select_into_rows(pkg: Package, task: Task, cat: str, table: str, ast: exp.Select) -> list[LineageRow]:
     select = ast.copy()
     select.set("into", None)
     return _select_rows(pkg, task, cat, table, select, sqlx.select_columns(select) or [], "SELECT ... INTO")
 
 
-def _insert_exec_rows(pkg, task, cat, raw):
+def _insert_exec_rows(pkg: Package, task: Task, cat: str, raw: str) -> list[LineageRow]:
     """INSERT ... EXEC: the columns are filled, by position, from the result of a stored procedure."""
     from .procs import normalise
-    target, columns, procedure = sqlx.insert_exec(raw)
+    target, columns, procedure = cast(sqlx.InsertExec, sqlx.insert_exec(raw))  # matched: classify() found this kind with insert_exec()
     name = normalise(procedure)
     if not columns:
         return _untraced(pkg, task, sqlx.table_id(cat, target), f"INSERT ... EXEC without a column list: loaded from the result of procedure {name}")
@@ -503,13 +538,13 @@ def _insert_exec_rows(pkg, task, cat, raw):
 class _Sides:
     """The target and the sources of an UPDATE or MERGE: says where a column named in the statement comes from."""
 
-    def __init__(self, statement, table, target_names, sources, cat, what):
+    def __init__(self, statement: exp.Expr, table: str, target_names: list[str], sources: dict[str, exp.Expr], cat: str, what: str) -> None:
         self.statement, self.table, self.cat, self.what = statement, table, cat, what
         self.target_names = {n.lower() for n in target_names if n}
         self.sources = sources  # alias in lower case -> table or subquery the statement reads
         self.cte_names = {c.alias.lower() for c in statement.find_all(exp.CTE)}
 
-    def of_source(self, node, name):
+    def of_source(self, node: exp.Expr, name: str) -> Trace:
         if isinstance(node, exp.Subquery):
             return tree_column_trace(_with_ctes(node.this, self.statement), name, self.cat, f"{self.what} source")
         if isinstance(node, exp.Table) and node.name and node.name.lower() in self.cte_names:
@@ -521,7 +556,7 @@ class _Sides:
             return Trace(sources={f"{_table_name(self.cat, node)}.{name}"})
         return Trace(notes=[f"{self.what} source is neither a table nor a query"])
 
-    def column(self, col):
+    def column(self, col: exp.Column) -> Trace:
         qualifier = (col.table or "").lower()
         in_target, in_sources = qualifier in self.target_names, qualifier in self.sources
         if in_sources and not in_target:
@@ -540,7 +575,7 @@ class _Sides:
         candidates.possible.add(f"{self.table}.{col.name}")
         return candidates
 
-    def assigned(self, expression):
+    def assigned(self, expression: exp.Expr) -> Trace:
         """What a value in a SET list or a VALUES row is made from. A scalar subquery is traced as a query of its own."""
         out = Trace()
         subqueries = [q for q in expression.find_all(exp.Select) if q.find_ancestor(exp.Select) is None]
@@ -559,8 +594,10 @@ class _Sides:
         return out
 
 
-def _assignment_rows(pkg, task, table, sides, assignments):
+def _assignment_rows(pkg: Package, task: Task, table: str, sides: _Sides, assignments: list[tuple[str, exp.Expr]]) -> list[LineageRow]:
     """One row per target column of a list of (column name, expression); a column set twice is one row."""
+    assigned: dict[str, list[exp.Expr]]
+    spelled: dict[str, str]
     assigned, spelled = {}, {}
     for name, expression in assignments:
         spelled.setdefault(name.lower(), name)
@@ -574,7 +611,7 @@ def _assignment_rows(pkg, task, table, sides, assignments):
     return rows
 
 
-def _merge_rows(pkg, task, cat, table, ast):
+def _merge_rows(pkg: Package, task: Task, cat: str, table: str, ast: exp.Merge) -> list[LineageRow]:
     """Each target column of a MERGE is set by its UPDATE and INSERT branches."""
     using, whens = ast.args.get("using"), ast.args.get("whens")
     if using is None or whens is None:
@@ -597,7 +634,7 @@ def _merge_rows(pkg, task, cat, table, ast):
     return rows + _assignment_rows(pkg, task, table, sides, assignments)
 
 
-def _update_rows(pkg, task, cat, table, ast):
+def _update_rows(pkg: Package, task: Task, cat: str, table: str, ast: exp.Update) -> list[LineageRow]:
     """Each column in the SET list of an UPDATE, from the tables in its FROM clause or from the target itself."""
     target = sqlx._update_target(ast)
     from_ = ast.args.get("from_")
@@ -613,7 +650,7 @@ def _update_rows(pkg, task, cat, table, ast):
 PARAMETER_MARK = re.compile(r"'(?:[^']|'')*'|\?")
 
 
-def _command_rows(tracer, comp):
+def _command_rows(tracer: FlowTracer, comp: Component) -> list[LineageRow] | None:
     """Rows for an OLE DB command that runs UPDATE ... SET col = ? or INSERT ... VALUES (?) once per row.
 
     The n-th question mark is the input column the component maps to Param_n. Returns None when
@@ -659,10 +696,11 @@ def _command_rows(tracer, comp):
     return rows
 
 
-STATEMENT_TRACERS = {"insert_select": _insert_select_rows, "select_into": _select_into_rows, "merge": _merge_rows, "update": _update_rows}
+# Any: the statement, whose class differs from kind to kind (Insert, Select, Merge, Update); the kind picks the function.
+STATEMENT_TRACERS: dict[str, Callable[[Package, Task, str, str, Any], list[LineageRow]]] = {"insert_select": _insert_select_rows, "select_into": _select_into_rows, "merge": _merge_rows, "update": _update_rows}
 
 
-def column_lineage(packages):
+def column_lineage(packages: list[Package]) -> list[LineageRow]:
     """One row per column that the packages write.
 
     Data flows: the mapped columns of every destination, and the columns an OLE DB command updates or
@@ -670,7 +708,7 @@ def column_lineage(packages):
     INSERT ... EXEC. A component that ends a data flow without being traced gets a single row with target
     column "*" and the reason.
     """
-    rows = []
+    rows: list[LineageRow] = []
     for pkg in packages:
         for task in pkg.running_tasks:
             if task.dataflow:
@@ -696,7 +734,7 @@ def column_lineage(packages):
     return rows
 
 
-def summary(rows):
+def summary(rows: list[LineageRow]) -> dict[str, int]:
     kinds = Counter(r["kind"] for r in rows)
     return {"columns": len(rows),
             "traced_to_source_columns": sum(kinds[k] for k in ("copied", "renamed", "derived", "constant", "generated")),
@@ -706,18 +744,21 @@ def summary(rows):
             "unresolved": kinds["unresolved"]}
 
 
-def _names(column, wanted):
+def _names(column: str, wanted: str) -> bool:
     """True if `column` is the wanted column: the full name, or its end from a dot (so the catalog may be left out)."""
     column = column.lower()
     return column == wanted or column.endswith((f".{wanted}", f" {wanted}"))
 
 
-def impact(rows, source_column):
+def impact(rows: list[LineageRow], source_column: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Target columns made from a source column: (certainly, possibly).
 
     A target that is itself read by another flow is followed further. A dependency is
     certain only if every step to it is certain. Names are compared without case.
     """
+    certain: set[tuple[str, str]]
+    possible: set[tuple[str, str]]
+    done: set[tuple[str, bool]]
     certain, possible, done = set(), set(), set()
     todo = [(source_column.lower(), True)]
     while todo:
@@ -735,13 +776,13 @@ def impact(rows, source_column):
     return sorted(certain), sorted(possible - certain)
 
 
-def is_known_column(rows, source_column):
+def is_known_column(rows: list[LineageRow], source_column: str) -> bool:
     """True if the column is read anywhere in the traced lineage."""
     wanted = source_column.lower()
     return any(_names(s, wanted) for r in rows for s in r["sources"] + r["possible_sources"])
 
 
-def write_csv(rows, path):
+def write_csv(rows: list[LineageRow], path: str | Path) -> None:
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["package", "task", "component", "target_table", "target_column", "kind", "sources", "possible_sources", "value", "via", "note"])

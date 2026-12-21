@@ -31,7 +31,12 @@ adapter that fills the same dataclasses. The limits of that claim are below.
 - **A generated model is a `Model` dataclass**, and `Generator.render()` returns
   every file as text before `write()` touches the disk.
 - **An assessment item is a dictionary on purpose.** It is the row written to
-  `assessment.json`; its keys are declared in `assess.Item`.
+  `assessment.json`; its keys are declared in `assess.Item`. The other rows
+  that are written out have a `TypedDict` too: lineage rows, inventory rows,
+  the reconciliation summary, the result of `assess()`.
+- **Every function states its types** and `mypy` checks them in CI, with
+  containers saying what they hold. Recurring shapes have a name (`Props`,
+  `Edge`, `Cte`, `Statement`).
 
 ## Where the boundary still leaks
 
@@ -49,7 +54,6 @@ adapter that fills the same dataclasses. The limits of that claim are below.
   `reconcile.py`); a test checks that they know the same codes.
 - The parser-boundary test is a list of forbidden names, not a proof: a
   property name it does not list would pass.
-- Type hints are sparse and no type checker runs.
 - Table ids are passed around as strings (they are dictionary keys and report
   text); `sqlx.TableId` is the one place they are split and built.
 - `assess` is about 160 lines in one function.

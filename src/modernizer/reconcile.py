@@ -18,12 +18,19 @@ import csv
 import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
 
 import sqlglot
 from sqlglot import exp
 
 from . import safetext
 from .sqlx import SQL_ERRORS, TableId, _tname, is_plain_identifier, table_id
+
+if TYPE_CHECKING:
+    from .dbtgen import Generator, Model
+
+Columns = list[tuple[str, str]]  # the columns to compare: [(name, SSIS type code or check class; "" when it is not known)]
+ColumnClasses = dict[str, dict[str, str]]  # table name -> {column in lower case: check class}
 
 NUMERIC = {"i1", "i2", "i4", "i8", "ui1", "ui2", "ui4", "ui8", "r4", "r8", "numeric", "decimal", "cy"}
 TEXT = {"str", "wstr"}
@@ -33,14 +40,14 @@ DATE = {"dbDate", "dbTimeStamp", "dbTimeStamp2", "date", "dbTimeStampOffset"}
 CLASSES = ("numeric", "text", "date", "other")
 
 
-def type_class(dtype):
+def type_class(dtype: str) -> str:
     """Check class of a column type: an SSIS type code, or one of the class names themselves."""
     if dtype in CLASSES:
         return dtype
     return "numeric" if dtype in NUMERIC else "text" if dtype in TEXT else "date" if dtype in DATE else "other"
 
 
-def parse_columns(spec):
+def parse_columns(spec: str) -> Columns:
     """'OrderID:numeric, Customer Name:text, OrderDate:date, Notes' -> [(name, class)]. No class means non-null count only."""
     out = []
     for part in spec.split(","):
@@ -53,11 +60,11 @@ def parse_columns(spec):
     return out
 
 
-def _tsql_ident(name):
+def _tsql_ident(name: str) -> str:
     return "[" + name.replace("]", "]]") + "]"
 
 
-def _checks(column, cls):
+def _checks(column: str, cls: str) -> list[tuple[str, str, str]]:
     """[(check suffix, T-SQL expression, portable expression with {c} for the column)] for one column."""
     out = [("non_null", "count({c})", "count({c})")]
     if cls == "numeric":
@@ -72,7 +79,7 @@ def _checks(column, cls):
     return [(f"{column}.{suffix}", old, new) for suffix, old, new in out]
 
 
-def old_query(table, columns):
+def old_query(table: str, columns: Columns) -> str:
     """T-SQL for the old table. table: catalog.schema.table; columns: [(name, dtype)]."""
     parts = list(TableId.parse(table)) if table.count(".") >= 2 else table.split(".")
     if len(parts) == 3 and parts[0] == "unknown":
@@ -87,7 +94,7 @@ def old_query(table, columns):
     return "\nunion all\n".join(parts) + "\norder by 1;\n"
 
 
-def new_query(model, columns, dialect, relation=None):
+def new_query(model: str, columns: Columns, dialect: str, relation: str | None = None) -> str:
     """Query for the new side in the target dialect: a dbt analysis on `model`, or plain SQL on `relation` when given."""
     ref = "zzrefmodelzz"
     parts = [f"select 'row_count' as check_name, cast(count(*) as varchar(60)) as check_value from {ref}"]
@@ -101,7 +108,7 @@ def new_query(model, columns, dialect, relation=None):
     return sql.replace(ref, relation or "{{ ref('%s') }}" % model)
 
 
-def class_of_sql_type(sql_type):
+def class_of_sql_type(sql_type: str) -> str:
     """Check class of a SQL type name such as 'decimal(38,6)', 'varchar' or 'timestamp'."""
     t = (sql_type or "").lower()
     if re.match(r"(tiny|small|big)?int|integer|decimal|numeric|double|real|float|(small)?money", t):
@@ -113,7 +120,7 @@ def class_of_sql_type(sql_type):
     return ""
 
 
-def classes_from_ddl(path):
+def classes_from_ddl(path: str | Path) -> tuple[ColumnClasses, int]:
     """Column classes from CREATE TABLE scripts: ({table name: {column in lower case: class}}, batches not parsed).
 
     path: a .sql file or a folder of them. A table name is schema.table, or
@@ -123,6 +130,7 @@ def classes_from_ddl(path):
     """
     path = Path(path)
     files = [path] if path.is_file() else sorted(path.rglob("*.sql"), key=lambda p: p.as_posix())
+    tables: ColumnClasses
     tables, unread = {}, 0
     for file in files:
         catalog = ""
@@ -149,7 +157,7 @@ def classes_from_ddl(path):
     return tables, unread
 
 
-def infer_select_classes(select, catalog, known):
+def infer_select_classes(select: exp.Expr, catalog: str, known: ColumnClasses) -> dict[str, str]:
     """{output column: check class} for a SELECT, where it can be told without guessing.
 
     known: {'catalog.schema.table' in lower case: {column in lower case: class}}.
@@ -162,7 +170,7 @@ def infer_select_classes(select, catalog, known):
         return {}
     tables = {(t.alias or t.name).lower(): table_id(catalog, _tname(t)).lower() for t in sel.find_all(exp.Table) if t.name}
 
-    def class_of(inner):
+    def class_of(inner: exp.Expr) -> str:
         if isinstance(inner, exp.Paren):
             return class_of(inner.this)
         if isinstance(inner, (exp.Sum, exp.Count, exp.Avg, exp.Mul, exp.Div)):
@@ -182,10 +190,10 @@ def infer_select_classes(select, catalog, known):
             return found.pop() if len(found) == 1 else ""  # all the arguments that can be told agree
         if isinstance(inner, exp.Column):
             tid = tables.get(inner.table.lower()) if inner.table else (next(iter(tables.values())) if len(tables) == 1 else None)
-            return known.get(tid, {}).get(inner.name.lower(), "")
+            return known.get(tid, {}).get(inner.name.lower(), "")  # type: ignore[arg-type]  # tid is None for a column of no known table: None is no key
         return ""
 
-    out = {}
+    out: dict[str, str] = {}
     for e in sel.expressions:
         cls = class_of(e.unalias())
         if cls and e.alias_or_name:
@@ -193,7 +201,7 @@ def infer_select_classes(select, catalog, known):
     return out
 
 
-def model_columns(m):
+def model_columns(m: Model) -> tuple[Columns, str]:
     """[(column, dtype)] to compare for a generated model, and how reliable that list is."""
     if m.final_cols:
         return [(ext, m.col_types.get(ext, "")) for _pipe, ext in m.final_cols], "from the destination's column mapping"
@@ -210,12 +218,21 @@ def model_columns(m):
     return [], "column list unknown: only the row count is compared"
 
 
-def write(gen, project_dir, out_dir):
+class SummaryRow(TypedDict):
+    """One row of reconciliation/models.csv: a model and what its query pair compares."""
+    model: str
+    old_table: str  # catalog.schema.table
+    columns: int  # number of columns compared
+    basis: str  # where the list of columns comes from
+    caveats: str
+
+
+def write(gen: Generator, project_dir: str | Path, out_dir: str | Path) -> list[SummaryRow]:
     """Write the query pairs and return one summary row per model."""
     project_dir, out_dir = Path(project_dir), Path(out_dir)
     (project_dir / "analyses" / "reconciliation").mkdir(parents=True, exist_ok=True)
     (out_dir / "old").mkdir(parents=True, exist_ok=True)
-    rows = []
+    rows: list[SummaryRow] = []
     for m in gen.models:
         if m.table.startswith("files."):  # the old side is a file, not a table that can be queried
             rows.append({"model": m.name, "old_table": m.table, "columns": 0, "basis": "exported file",
@@ -250,12 +267,12 @@ def write(gen, project_dir, out_dir):
     return rows
 
 
-def runbook():
+def runbook() -> str:
     """The cutover runbook shipped with the package (src/modernizer/reconciliation-runbook.md in the repository)."""
     return (Path(__file__).parent / "reconciliation-runbook.md").read_text(encoding="utf-8")
 
 
-def _norm(value):
+def _norm(value: str | None) -> Decimal | str | None:
     v = (value or "").strip()
     if v.upper() in ("", "NULL", "NONE"):
         return None
@@ -266,20 +283,20 @@ def _norm(value):
     return d if d.is_finite() else v
 
 
-def read_result(path):
+def read_result(path: str | Path) -> dict[str, str]:
     """{check_name: value} from a CSV with the two result columns (header optional)."""
     raw = Path(path).read_bytes()
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
     first = next((ln for ln in text.splitlines() if ln.strip()), "")
     delimiter = max(",;\t|", key=first.count) if first else ","  # sqlcmd, SSMS and client tools export differently
-    out = {}
+    out: dict[str, str] = {}
     for row in csv.reader(text.splitlines(), delimiter=delimiter):
         if len(row) >= 2 and row[0].strip().lower() != "check_name":
             out[row[0].strip()] = row[1]
     return out
 
 
-def diff(old, new, tolerance=Decimal("0")):
+def diff(old: dict[str, str], new: dict[str, str], tolerance: Decimal = Decimal("0")) -> list[tuple[str, str, str]]:
     """Compare two {check: value} results. Returns [(check, old, new)] for every difference.
 
     The tolerance applies to sums only. Counts, lengths and dates must be equal.

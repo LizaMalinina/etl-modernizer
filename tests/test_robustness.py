@@ -159,3 +159,14 @@ def test_the_report_date_can_be_fixed_so_that_two_runs_are_identical(tmp_path, m
     assert first == second and "report.html" in first and b"2026-01-01" in first["report.html"]
     monkeypatch.delenv("SOURCE_DATE_EPOCH")
     assert report.report_date() >= report.date(2026, 12, 21)
+
+
+def test_an_element_without_a_name_or_an_id_gets_the_empty_string_not_none(tmp_path):
+    """The dataclasses say these are text. A file that leaves one out is still parsed, and they are still text."""
+    nameless = PIPELINE.replace(' name="Src"', "").replace('<output name="Out">', "<output>").replace(' DTS:ObjectName="DF"', "")
+    (tmp_path / "p.dtsx").write_text(nameless, encoding="utf-8")
+    task = parse_folder(tmp_path)[0].tasks[0]
+    source = task.dataflow.components["Package\\DF\\Src"]
+    assert (task.name, source.name, [output.name for output in source.outputs]) == ("", "", [""])
+    result = assess(parse_folder(tmp_path))  # and nothing downstream trips over it
+    assert result["totals"]["packages"] == 1

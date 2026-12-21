@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Callable
 from typing import NamedTuple
 
 import sqlglot
@@ -15,7 +16,7 @@ from sqlglot.dialects.dialect import Dialect
 SQL_ERRORS = (sqlglot.errors.SqlglotError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError)
 
 
-def snake(s):
+def snake(s: str) -> str:
     s = re.sub(r"[\[\]\"`]", "", s or "")
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
@@ -23,7 +24,7 @@ def snake(s):
     return s or "x"
 
 
-def short_name(name, limit=100):
+def short_name(name: str, limit: int = 100) -> str:
     """A model or file name that fits a file system: a long one is cut and ends in a hash of the whole name, so it stays unique."""
     if len(name) <= limit:
         return name
@@ -86,13 +87,13 @@ RESERVED_BY_TARGET = {
 _RESERVED_ANYWHERE = frozenset().union(*RESERVED_BY_TARGET.values())
 
 
-def is_plain_identifier(name, dialect=None):
+def is_plain_identifier(name: str, dialect: str | None = None) -> bool:
     """True when a name can be written without quotes for the target: letters, digits, underscore, and not a reserved word.
 
     Without a target the name must be plain for every target.
     """
     lowered = (name or "").lower()
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or "") or lowered in RESERVED or lowered in RESERVED_BY_TARGET.get(dialect, _RESERVED_ANYWHERE):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or "") or lowered in RESERVED or lowered in RESERVED_BY_TARGET.get(dialect, _RESERVED_ANYWHERE):  # type: ignore[arg-type]  # no target: None is no key, so the words of every target apply
         return False
     try:
         tree = sqlglot.parse_one(f"select {name} from t")
@@ -102,7 +103,7 @@ def is_plain_identifier(name, dialect=None):
     return isinstance(first, exp.Column) and first.name.lower() == name.lower() and not first.table and tree.find(exp.From) is not None
 
 
-def render_type(sql_type, dialect):
+def render_type(sql_type: str, dialect: str) -> str:
     """A generic type name ('varchar(50)', 'boolean', 'timestamp') as the target dialect writes it."""
     try:
         dt = exp.DataType.build(sql_type, dialect="postgres")
@@ -124,21 +125,21 @@ class TableId(NamedTuple):
     schema: str
     name: str
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.catalog}.{self.schema}.{self.name}"
 
     @property
-    def in_catalog(self):
+    def in_catalog(self) -> str:
         """schema.table: the name inside its catalog."""
         return f"{self.schema}.{self.name}"
 
     @classmethod
-    def parse(cls, text):
+    def parse(cls, text: str) -> TableId:
         catalog, schema, name = text.rsplit(".", 2)
         return cls(catalog, schema, name)
 
 
-def table_id(default_catalog, name):
+def table_id(default_catalog: str, name: str) -> str:
     """The id of a table named in SQL or in a component property.
 
     `name` is schema.table, or catalog.schema.table when the catalog was written
@@ -147,11 +148,11 @@ def table_id(default_catalog, name):
     return name if name.count(".") >= 2 else f"{default_catalog}.{name}"
 
 
-def _name_parts(raw):
+def _name_parts(raw: str) -> list[str]:
     return [p.strip('[]"` ') for p in re.split(r"\.(?![^\[]*\])", raw.strip()) if p.strip('[]"` ')]
 
 
-def norm_table(raw, default_schema="dbo"):
+def norm_table(raw: str, default_schema: str = "dbo") -> str:
     """'[dw].[DimCustomer]' -> 'dw.DimCustomer' (schema.table, original case)."""
     parts = _name_parts(raw)
     if len(parts) == 1:
@@ -159,18 +160,18 @@ def norm_table(raw, default_schema="dbo"):
     return ".".join(parts[-2:])
 
 
-def written_name(raw, default_schema="dbo"):
+def written_name(raw: str, default_schema: str = "dbo") -> str:
     """Like norm_table, but keeps the catalog when the name has one: '[Other].[dbo].[T]' -> 'Other.dbo.T'."""
     parts = _name_parts(raw)
     return ".".join(parts[-3:]) if len(parts) >= 3 else norm_table(raw, default_schema)
 
 
-def _is_temp(t: exp.Table):
+def _is_temp(t: exp.Table) -> bool:
     """#temp tables and @table variables: working storage of a batch, never a source."""
     return t.name.startswith(("#", "@")) or t.sql("tsql").lstrip("[").startswith(("#", "@"))
 
 
-def _tname(t: exp.Table):
+def _tname(t: exp.Table) -> str:
     """schema.table, or catalog.schema.table when the SQL names the catalog."""
     return f"{t.catalog}.{t.db or 'dbo'}.{t.name}" if t.catalog else f"{t.db or 'dbo'}.{t.name}"
 
@@ -178,7 +179,10 @@ def _tname(t: exp.Table):
 INSERT_EXEC = re.compile(r"^\s*insert\s+(?:into\s+)?(?P<table>[^\s(]+)\s*(?:\((?P<columns>[^)]*)\))?\s*exec(?:ute)?\s+(?P<procedure>[^\s(;]+)", re.I)
 
 
-def insert_exec(sql):
+InsertExec = tuple[str, list[str], str]  # (target table, column names, procedure) of an INSERT ... EXEC statement
+
+
+def insert_exec(sql: str) -> InsertExec | None:
     """(target table, [column names], procedure) of an INSERT ... EXEC statement, or None."""
     m = INSERT_EXEC.match(sql or "")
     if not m:
@@ -187,7 +191,7 @@ def insert_exec(sql):
     return written_name(m.group("table")), columns, m.group("procedure")
 
 
-def _update_target(statement):
+def _update_target(statement: exp.Update) -> exp.Table:
     """The table an UPDATE changes. `update t set ... from dw.T as t` names the alias, not the table."""
     target = statement.this
     if isinstance(target, exp.Table) and not target.db:
@@ -197,9 +201,30 @@ def _update_target(statement):
     return target
 
 
-def classify(sql):
-    """Return [(kind, target_table|None, [source tables], ast|None, raw)] per statement."""
-    out = []
+# One statement of a batch, as classify() returns it: (kind, target table or None, source tables, parsed statement or None, text).
+Statement = tuple[str, str | None, list[str], exp.Expr | None, str]
+
+
+def _written_table(statement: exp.Expr) -> exp.Table | None:
+    """The table a statement writes to, or None when it writes to none (a query, a call) or names none."""
+    if isinstance(statement, exp.Insert | exp.Delete):
+        return statement.this.find(exp.Table) if statement.this is not None else None
+    if isinstance(statement, exp.Merge):
+        return statement.this if isinstance(statement.this, exp.Table) else statement.this.find(exp.Table)
+    if isinstance(statement, exp.Update):
+        return _update_target(statement)
+    if isinstance(statement, exp.Select) and statement.args.get("into") is not None:
+        return statement.args["into"].this
+    return None
+
+
+def classify(sql: str) -> list[Statement]:
+    """Return [(kind, target_table|None, [source tables], ast|None, raw)] per statement.
+
+    A statement that writes to a #temporary table or a @table variable has the kind "temp" and no
+    target: that table exists while the task runs and is no table of the estate.
+    """
+    out: list[Statement] = []
     try:
         stmts = [s for s in sqlglot.parse(sql, read="tsql") if s is not None]
     except SQL_ERRORS:
@@ -210,12 +235,15 @@ def classify(sql):
     for s in stmts:
         cte_names = {c.alias for c in s.find_all(exp.CTE)}
         tables = [_tname(t) for t in s.find_all(exp.Table) if t.name and t.name not in cte_names and not _is_temp(t)]
-        if isinstance(s, exp.TruncateTable):
+        written = _written_table(s)
+        if written is not None and _is_temp(written):
+            out.append(("temp", None, sorted(set(tables)), s, s.sql("tsql")))
+        elif isinstance(s, exp.TruncateTable):
             out.append(("truncate", None, [], s, s.sql("tsql")))
-        elif isinstance(s, exp.Delete):
-            out.append(("delete", _tname(s.find(exp.Table)), [], s, s.sql("tsql")))
-        elif isinstance(s, exp.Insert) and isinstance(s.expression, (exp.Select, exp.Union)):
-            tgt = _tname(s.find(exp.Table))
+        elif isinstance(s, exp.Delete) and written is not None:
+            out.append(("delete", _tname(written), [], s, s.sql("tsql")))
+        elif isinstance(s, exp.Insert) and isinstance(s.expression, (exp.Select, exp.Union)) and written is not None:
+            tgt = _tname(written)
             read = [s.expression] + ([s.args["with_"]] if s.args.get("with_") is not None else [])  # the select and the CTEs in front of the INSERT
             src = [_tname(t) for part in read for t in part.find_all(exp.Table) if t.name and t.name not in cte_names and not _is_temp(t)]
             out.append(("insert_select", tgt, sorted(set(src) - {tgt}) or src, s, s.sql("tsql")))
@@ -239,7 +267,7 @@ def classify(sql):
     return out
 
 
-def source_kind(sql):
+def source_kind(sql: str) -> str:
     """How a data flow source query can be handled: 'query', 'proc' (stored procedure call) or 'unparsed'."""
     if re.search(r"(?:^|;)\s*(?:exec|execute)\b", sql or "", flags=re.I):
         return "proc"  # also "SET NOCOUNT ON; EXEC dbo.p ?"
@@ -255,7 +283,7 @@ def source_kind(sql):
     return "query" if isinstance(tree, (exp.Select, exp.Union)) or tree.find(exp.Select) is not None else "unparsed"
 
 
-def source_tables(sql):
+def source_tables(sql: str) -> list[str]:
     try:
         tree = sqlglot.parse_one(sql, read="tsql")
     except SQL_ERRORS:
@@ -267,7 +295,7 @@ def source_tables(sql):
 _TEXT_FUNCS = (exp.Upper, exp.Lower, exp.Trim, exp.Substring, exp.Left, exp.Right, exp.Concat, exp.DPipe)
 
 
-def _is_text(e):
+def _is_text(e: exp.Expr) -> bool:
     """True when a T-SQL expression is evidently a string."""
     if isinstance(e, exp.Literal):
         return e.is_string
@@ -284,19 +312,19 @@ def _is_text(e):
     return isinstance(e, _TEXT_FUNCS)
 
 
-def _is_number(e):
+def _is_number(e: exp.Expr) -> bool:
     if isinstance(e, exp.Paren):
         return _is_number(e.this)
     return (isinstance(e, exp.Literal) and not e.is_string) or isinstance(e, (exp.Mul, exp.Div, exp.Sub, exp.Neg, exp.Count, exp.Sum, exp.Avg))
 
 
-def fix_string_plus(tree):
+def fix_string_plus(tree: exp.Expr) -> int:
     """T-SQL uses + for string concatenation; other dialects need ||.
 
     A chain of + that contains an evident string becomes ||. Returns the number of
     + operators left between operands whose type cannot be told from the SQL.
     """
-    def convert(node):
+    def convert(node: exp.Expr) -> None:
         if isinstance(node, exp.Paren):
             convert(node.this)
         elif isinstance(node, exp.Add):
@@ -320,19 +348,20 @@ def fix_string_plus(tree):
     return unknown
 
 
-def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
+def to_dbt_sql(select_ast_or_sql: exp.Expr | str, resolver: Callable[[str], str], dialect: str, param_prefix: str = "ssis") -> tuple[str, list[str], list[str]]:
     """Transpile a T-SQL SELECT to `dialect`, replacing each table with resolver('schema.table') jinja.
 
     Returns (sql, notes, params). resolver returns e.g. "{{ ref('x') }}" or "{{ source('a','b') }}".
     SSIS '?' parameters become dbt vars named <param_prefix>__param_<n>.
     """
+    params: list[str]
     notes, params = [], []
     try:
         tree = sqlglot.parse_one(select_ast_or_sql, read="tsql") if isinstance(select_ast_or_sql, str) else select_ast_or_sql.copy()
     except SQL_ERRORS as e:  # keep the original, flag it
         return str(select_ast_or_sql), [f"could not parse SQL ({type(e).__name__}); kept verbatim"], []
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
-    mapping = {}
+    mapping: dict[str, str] = {}
     for t in list(tree.find_all(exp.Table)):
         if not t.name or t.name in ctes:
             continue
@@ -370,11 +399,11 @@ def to_dbt_sql(select_ast_or_sql, resolver, dialect, param_prefix="ssis"):
         sql = tree.sql(dialect="tsql", pretty=True)
         notes.append(f"could not transpile to {dialect} ({type(e).__name__}); left as T-SQL")
     for key, jinja in mapping.items():
-        sql = re.sub(rf'["`\[]?{key}["`\]]?', lambda _m, j=jinja: j, sql, flags=re.I)
+        sql = re.sub(rf'["`\[]?{key}["`\]]?', lambda _m, j=jinja: j, sql, flags=re.I)  # type: ignore[misc]  # mypy cannot infer a lambda that binds a default argument
     return sql, notes, params
 
 
-def select_columns(tree):
+def select_columns(tree: exp.Expr) -> list[str] | None:
     """Output column names of a SELECT, or None when they cannot be known (select *)."""
     sel = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
     if sel is None:
@@ -383,11 +412,11 @@ def select_columns(tree):
     return None if any(n in ("", "*") for n in names) else names
 
 
-def columns_by_table(tree):
+def columns_by_table(tree: exp.Expr) -> dict[str, set[str]]:
     """{table name as written (see table_id): {column names referenced}} for tables in a query (best effort)."""
     ctes = {c.alias for c in tree.find_all(exp.CTE)}
     tables = [t for t in tree.find_all(exp.Table) if t.name and t.name not in ctes]
-    out = {}
+    out: dict[str, set[str]] = {}
     if len({_tname(t) for t in tables}) == 1 and tables:
         out[_tname(tables[0])] = {c.name for c in tree.find_all(exp.Column)}
         return out

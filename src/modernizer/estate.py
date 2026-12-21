@@ -11,10 +11,10 @@ from __future__ import annotations
 from . import collineage
 from .assess import assess
 from .dbtgen import Generator
-from .dtsx import unreadable_package
+from .dtsx import Package, unreadable_package
 
 
-def isolate(packages, target="fabric"):
+def isolate(packages: list[Package], target: str = "fabric") -> tuple[list[Package], list[tuple[str, str]]]:
     """The packages, with every one the tool fails on replaced by an unreadable_package stand-in.
 
     Returns (packages, [(package name, reason)]). A package that only fails together with

@@ -17,18 +17,52 @@ import shutil
 import socket
 import ssl
 import subprocess
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, TypedDict
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
 from . import safetext
+from .dtsx import Package
 
 PQ_GROUPS = ("MLKEM", "KYBER", "FRODO", "BIKE", "HQC")
 PQ_SIGS = ("ML-DSA", "MLDSA", "DILITHIUM", "SLH-DSA", "SPHINCS", "FALCON")
 
+Years = int | float | None  # how long the data must stay confidential; None when nobody said
+Lifetimes = dict[str, dict[str, Any]]  # connection name or catalog -> {years, classification}, as read from YAML
+Endpoint = dict[str, Any]  # one entry of the endpoints YAML: name, host, port, data, confidential_years, ...
 
-def parse_conn_string(cs):
+
+class Row(TypedDict):
+    """One line of the inventory, as written to crypto_inventory.csv."""
+    asset: str
+    evidence: str  # ssis-config | live-scan | file
+    kind: str
+    endpoint: str
+    used_by: str
+    data: str
+    confidential_years: Years
+    protocol: str
+    key_exchange: str
+    certificate: str
+    expires: str
+    exposure: str
+    priority: str
+    findings: str
+
+
+class Certificate(TypedDict):
+    """What describe_cert reads from a certificate."""
+    key: str
+    sig: str
+    expires: str
+    pq: bool
+    subject: str
+
+
+def parse_conn_string(cs: str) -> dict[str, str]:
     out = {}
     for part in cs.split(";"):
         if "=" in part:
@@ -37,7 +71,7 @@ def parse_conn_string(cs):
     return out
 
 
-def priority(exposure, years):
+def priority(exposure: str, years: Years) -> str:
     """P0 fix now regardless of quantum; P1 plan this year; P2 next; P3 follow vendors."""
     if exposure == "plaintext":
         return "P0"
@@ -52,10 +86,11 @@ def priority(exposure, years):
     return "P3"
 
 
-def from_ssis(packages, lifetimes=None):
+def from_ssis(packages: Iterable[Package], lifetimes: Lifetimes | None = None) -> list[Row]:
     """Static findings from SSIS connection managers. lifetimes: {name_or_catalog: {years, classification}}"""
     lifetimes = lifetimes or {}
-    seen, rows = {}, []
+    seen: dict[tuple[str, str], Row] = {}
+    rows: list[Row] = []
     for p in packages:
         for c in p.connections.values():
             if (c.name, c.connection_string) in seen:
@@ -67,7 +102,8 @@ def from_ssis(packages, lifetimes=None):
             catalog = kv.get("initial catalog") or kv.get("database") or ""
             life = lifetimes.get(c.name) or lifetimes.get(catalog) or {}
             years = life.get("years")
-            findings, exposure = [], "classical-key-exchange"
+            findings: list[str] = []
+            exposure = "classical-key-exchange"
             if kind in ("FLATFILE", "FILE", "EXCEL", "MULTIFLATFILE"):
                 exposure = "not-network"
                 findings.append("local or share file: check disk/share encryption and who can read it")
@@ -102,17 +138,18 @@ def from_ssis(packages, lifetimes=None):
             else:
                 exposure = "unknown"
                 findings.append(f"connection type {kind} not analysed")
-            seen[(c.name, c.connection_string)] = row = {
+            row: Row = {
                 "asset": c.name, "evidence": "ssis-config", "kind": kind, "endpoint": host, "used_by": p.name,
                 "data": life.get("classification", catalog or ""), "confidential_years": years,
                 "protocol": "", "key_exchange": "", "certificate": "", "expires": "",
                 "exposure": exposure, "priority": priority(exposure, years), "findings": "; ".join(findings),
             }
+            seen[(c.name, c.connection_string)] = row
             rows.append(row)
     return rows
 
 
-def describe_cert(der_or_pem):
+def describe_cert(der_or_pem: bytes) -> Certificate:
     from cryptography import x509
     from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
@@ -137,7 +174,7 @@ def describe_cert(der_or_pem):
             "subject": cert.subject.rfc4514_string()}
 
 
-def scanner_can_see_hybrid():
+def scanner_can_see_hybrid() -> tuple[bool, str]:
     """Hybrid ML-KEM groups are only offered by OpenSSL 3.5+. An older scanner cannot tell
     whether a server supports them, so its 'classical' verdict would be meaningless."""
     exe = shutil.which("openssl")
@@ -151,7 +188,7 @@ def scanner_can_see_hybrid():
         return False, "openssl version unknown"
 
 
-def _openssl_group(host, port, timeout):
+def _openssl_group(host: str, port: int, timeout: float) -> str:
     """Ask the openssl CLI which key-exchange group was negotiated (Python's ssl does not expose it)."""
     exe = shutil.which("openssl")
     if not exe:
@@ -166,10 +203,11 @@ def _openssl_group(host, port, timeout):
     return m.group(1).strip() if m else ""
 
 
-def scan_endpoint(ep, timeout=6):
+def scan_endpoint(ep: Endpoint, timeout: float = 6) -> Row:
     """ep: {name, host, port, data, confidential_years, starttls?}. Direct TLS only."""
-    host, port, years = ep["host"], int(ep.get("port", 443)), ep.get("confidential_years")
-    row = {"asset": ep.get("name", host), "evidence": "live-scan", "kind": ep.get("kind", "TLS"), "endpoint": f"{host}:{port}",
+    host: str = ep["host"]
+    port, years = int(ep.get("port", 443)), ep.get("confidential_years")
+    row: Row = {"asset": ep.get("name", host), "evidence": "live-scan", "kind": ep.get("kind", "TLS"), "endpoint": f"{host}:{port}",
            "used_by": ep.get("used_by", ""), "data": ep.get("data", ""), "confidential_years": years,
            "protocol": "", "key_exchange": "", "certificate": "", "expires": "", "exposure": "unknown", "priority": "", "findings": ""}
     if ep.get("protocol_note"):
@@ -182,18 +220,19 @@ def scan_endpoint(ep, timeout=6):
     try:
         with socket.create_connection((host, port), timeout=timeout) as raw, ctx.wrap_socket(raw, server_hostname=host) as s:
             row["protocol"] = s.version() or ""
-            cipher = s.cipher()[0] if s.cipher() else ""
+            negotiated = s.cipher()
+            cipher = negotiated[0] if negotiated else ""
             der = s.getpeercert(binary_form=True)
     except (OSError, ValueError) as e:  # refused, timed out, not TLS (ssl.SSLError is an OSError), or a host name that is no host name
         row["findings"] = f"no direct TLS handshake ({type(e).__name__}): plaintext service, STARTTLS-style protocol, or unreachable from here"
         row["priority"] = priority("unknown", years)
         return row
-    cert = describe_cert(der) if der else {"key": "", "sig": "", "expires": "", "pq": False}
+    cert: Certificate = describe_cert(der) if der else {"key": "", "sig": "", "expires": "", "pq": False, "subject": ""}
     group = _openssl_group(host, port, timeout)
     row["key_exchange"] = group or (cipher if "ECDHE" in cipher or "DHE" in cipher else "not reported by this scanner")
     row["certificate"] = f"{cert['key']} / {cert['sig']}"
     row["expires"] = cert["expires"]
-    findings = []
+    findings: list[str] = []
     hybrid = any(g in group.upper() for g in PQ_GROUPS)
     if hybrid:
         row["exposure"] = "pq-hybrid"
@@ -218,8 +257,8 @@ def scan_endpoint(ep, timeout=6):
     return row
 
 
-def scan_files(folder):
-    rows = []
+def scan_files(folder: str | Path) -> list[Row]:
+    rows: list[Row] = []
     for f in sorted(Path(folder).rglob("*")):
         if f.suffix.lower() in (".pem", ".crt", ".cer"):
             try:
@@ -250,8 +289,9 @@ FIELDS = ["priority", "asset", "kind", "endpoint", "used_by", "data", "confident
 ORDER = {"P0": 0, "P1": 1, "P2": 2, "P2?": 3, "P3": 4, "OK": 5, "n/a": 6, "": 7}
 
 
-def inventory(packages=None, lifetimes=None, endpoints=None, files_dir=None):
-    rows = []
+def inventory(packages: Iterable[Package] | None = None, lifetimes: Lifetimes | None = None, endpoints: Iterable[Endpoint] | None = None,
+              files_dir: str | Path | None = None) -> list[Row]:
+    rows: list[Row] = []
     if packages:
         rows += from_ssis(packages, lifetimes)
     for ep in endpoints or []:
@@ -262,7 +302,7 @@ def inventory(packages=None, lifetimes=None, endpoints=None, files_dir=None):
     return rows
 
 
-def write_csv(rows, path):
+def write_csv(rows: Iterable[Row], path: str | Path) -> None:
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()

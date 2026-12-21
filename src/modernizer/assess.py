@@ -4,10 +4,12 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TypedDict
+from typing import Any, TypedDict, cast
+
+from sqlglot import exp
 
 from . import procs, sqlx
-from .dtsx import Package
+from .dtsx import Component, Connection, DataFlow, Package, Task
 
 # kind -> (complexity points, conversion mode, note)
 # modes: auto = generated and expected to work; review = generated, a person must check the logic;
@@ -60,6 +62,8 @@ WEIGHTS = {
     "sql_select_into": (3, "review", "becomes a model; SELECT ... INTO creates the table on every run, so the model is a full rebuild"),
     "sql_insert_exec": (6, "manual", "loads a table from the result of a stored procedure: the procedure must be assessed and ported"),
     "sql_other": (2, "manual", "statement type not recognised"),
+    "sql_temp": (2, "manual", "fills or changes a temporary table or table variable, which only exists while the task runs: "
+                              "fold the statement into the model that reads it"),
     "sql_unparsed": (3, "manual", "SQL could not be parsed"),
     "script_task": (8, "manual", "custom C#/VB code: port to Python or an orchestrator task"),
     "execute_package": (0.5, "orchestration", "replaced by the dbt DAG and the scheduler"),
@@ -83,7 +87,11 @@ WEIGHTS = {
     "unreadable_package": (8, "manual", "package file could not be read; assess it by hand"),
 }
 
-DEFAULT_EFFORT = {
+# The effort settings: DEFAULT_EFFORT with the settings of a user's YAML file laid over it. cli.read_effort checks
+# the names in that file and not the values, so a value is whatever the file holds.
+Effort = dict[str, Any]
+
+DEFAULT_EFFORT: Effort = {
     "hours_per_point": {"auto": 0.4, "review": 0.9, "manual": 2.5, "ingest": 1.5, "orchestration": 1.0, "dropped": 0.1},
     "hours_per_package_fixed": 3.0,
     "project_overhead_pct": 25,
@@ -103,19 +111,19 @@ class Writer:
     model: str = ""
     folder: str = ""
     comp_ref: str | None = None
-    stmt: object = None
-    task_obj: object = None
-    sources: list = field(default_factory=list)
+    stmt: exp.Expr | None = None
+    task_obj: Task | None = None
+    sources: list[str] = field(default_factory=list)
 
 
-def catalog_of(conn):
+def catalog_of(conn: Connection | None) -> str:
     if conn is None:
         return "unknown"
     m = re.search(r"(?:Initial Catalog|Database)\s*=\s*([^;]+)", conn.connection_string, flags=re.I)
     return m.group(1).strip() if m else conn.name
 
 
-def comp_tables(pkg, comp):
+def comp_tables(pkg: Package, comp: Component) -> list[str]:
     """Tables a component reads (sources, lookups) as catalog.schema.table ids."""
     cat = catalog_of(pkg.connections.get(comp.connection))
     if comp.kind == "file_source":
@@ -129,7 +137,7 @@ def comp_tables(pkg, comp):
     return []
 
 
-def dest_table(pkg, comp):
+def dest_table(pkg: Package, comp: Component) -> str | None:
     cat = catalog_of(pkg.connections.get(comp.connection))
     return sqlx.table_id(cat, sqlx.written_name(comp.table_name)) if comp.table_name else None
 
@@ -138,7 +146,7 @@ def dest_table(pkg, comp):
 REJECT_WORDS = re.compile(r"\b(?:reject(?:s|ed|ions?)?|invalid|quarantined?|unmatched|no[ _]?match|errors|error[ _](?:rows?|output|file))\b", re.I)
 
 
-def is_reject_path(df, comp):
+def is_reject_path(df: DataFlow, comp: Component) -> bool:
     """Is this file destination a reject file rather than an export?
 
     Yes when its own name, its connection or the output that feeds it says so,
@@ -153,7 +161,7 @@ def is_reject_path(df, comp):
     return False
 
 
-def upstream_components(df, ref, seen=None):
+def upstream_components(df: DataFlow, ref: str, seen: list[str] | None = None) -> list[str]:
     seen = seen if seen is not None else []
     for a, _o in df.upstream(ref):
         if a not in seen:
@@ -173,13 +181,68 @@ class Item(TypedDict):
     note: str  # why it has that mode, and what was found in it
 
 
-def _item(pkg, task, name, key, extra="") -> Item:
+class LineageEdge(TypedDict):
+    """One step of the table lineage: a task of a package fills dst from src. Written to assessment.json as it is."""
+    src: str  # catalog.schema.table
+    dst: str  # catalog.schema.table
+    package: str
+    via: str  # name of the task
+
+
+class PackageSummary(TypedDict):
+    """Size, effort and place in the migration order of one package. Written to assessment.json as it is."""
+    package: str
+    tasks: int
+    components: int
+    points: float
+    by_mode: dict[str, float]  # conversion mode -> points
+    hours: float
+    band: str  # simple | medium | complex
+    depends_on: list[str]  # names of the packages whose tables it reads
+    wave: int  # 1 is the first wave; 0 for a package that only schedules others
+
+
+class Totals(TypedDict):
+    """The figures of the whole estate. Written to assessment.json as they are."""
+    packages: int
+    tasks: int
+    components: int
+    points: float
+    models: int
+    pct_auto: int
+    pct_review: int
+    pct_manual: int
+    pct_outside_dbt: int
+    hours: int
+    hours_low: int
+    hours_high: int
+    days_low: float
+    days_high: float
+    manual_baseline_hours: int
+    saving_pct: int
+
+
+class Assessment(TypedDict):
+    """What assess() returns."""
+    items: list[Item]
+    writers: list[Writer]
+    edges: list[LineageEdge]
+    waves: list[list[str]]  # package names, in migration order
+    cycles: list[list[str]]  # packages that depend on each other and move together
+    orchestrators: list[str]  # packages that only schedule others
+    packages: list[PackageSummary]
+    totals: Totals
+    hotspots: list[Item]  # the manual items, largest first
+    effort: Effort
+
+
+def _item(pkg: str, task: str, name: str, key: str, extra: str = "") -> Item:
     pts, mode, note = WEIGHTS[key]
     return {"package": pkg, "task": task, "item": name, "kind": key, "mode": mode, "points": pts,
             "note": "; ".join(x for x in (note, extra) if x)}
 
 
-def component_key(c):
+def component_key(c: Component) -> str:
     """Scoring key of a data flow component. Shared with the generator so both agree."""
     if c.kind == "source":
         if c.dynamic and not (c.query or c.table_name):
@@ -196,7 +259,7 @@ def component_key(c):
     return c.kind if c.kind in WEIGHTS else "unknown"
 
 
-def _task_extra(t):
+def _task_extra(t: Task) -> list[str]:
     """Notes that apply to any task: where it runs and what is only known at run time."""
     extra = []
     if t.event:
@@ -206,7 +269,7 @@ def _task_extra(t):
     return extra
 
 
-def model_name(table, taken):
+def model_name(table: str, taken: set[str]) -> tuple[str, str]:
     """Name and folder of the model that replaces a table, following the staging / intermediate / marts convention.
 
     Tables named as dimensions or facts become dim_* / fct_* in marts. Every
@@ -230,9 +293,9 @@ def model_name(table, taken):
     return n, folder
 
 
-def _size_procedure_calls(items, calls, procedures):
+def _size_procedure_calls(items: list[Item], calls: list[tuple[Item, str]], procedures: dict[str, procs.Procedure]) -> None:
     """Replace the flat score of a procedure call by one taken from the procedure's source, when it is known."""
-    seen = set()
+    seen: set[str] = set()
     for it, sql in calls:
         proc = procedures.get(procs.called_procedure(sql) or "")
         if proc is None:
@@ -243,15 +306,16 @@ def _size_procedure_calls(items, calls, procedures):
             seen.add(proc.name)
             key = "proc_dml" if proc.changes_data else "proc_query"
             pts, extra = proc.points, f"{proc.name} sized from {proc.path}: {proc.summary}"
-        it.update(kind=key, mode=WEIGHTS[key][1], points=pts, note=f"{WEIGHTS[key][2]}; {extra}")
+        it.update({"kind": key, "mode": WEIGHTS[key][1], "points": pts, "note": f"{WEIGHTS[key][2]}; {extra}"})
 
 
-def assess(packages: list[Package], effort=None, procedures=None):
+def assess(packages: list[Package], effort: Effort | None = None, procedures: dict[str, procs.Procedure] | None = None) -> Assessment:
     effort = {**DEFAULT_EFFORT, **(effort or {})}
     effort["hours_per_point"] = {**DEFAULT_EFFORT["hours_per_point"], **effort.get("hours_per_point", {})}
+    edges: list[LineageEdge]
     items, writers, edges, reads = [], [], [], defaultdict(set)
     proc_calls = []  # (item, SQL of the call)
-    taken = set()
+    taken: set[str] = set()
     for pkg in packages:
         for t in pkg.tasks:
             if t.disabled:  # it does not run: listed with the reason, not converted
@@ -297,7 +361,7 @@ def assess(packages: list[Package], effort=None, procedures=None):
                     for tb in srcs:
                         reads[pkg.name].add(tb)
                     if c.kind == "destination" and dest_table(pkg, c):
-                        tbl = dest_table(pkg, c)
+                        tbl = cast(str, dest_table(pkg, c))  # a table: tested in the line above
                         w = Writer(pkg.name, t.name, "dataflow", tbl, comp_ref=c.ref, sources=srcs, task_obj=t)
                         w.model, w.folder = model_name(tbl, taken)
                         writers.append(w)
@@ -323,7 +387,7 @@ def assess(packages: list[Package], effort=None, procedures=None):
                     if kind == "exec_proc":
                         proc_calls.append((items[-1], raw))
                     elif kind == "insert_exec":  # size the procedure it calls, like any other call
-                        proc_calls.append((items[-1], f"exec {sqlx.insert_exec(raw)[2]}"))
+                        proc_calls.append((items[-1], f"exec {cast(sqlx.InsertExec, sqlx.insert_exec(raw))[2]}"))  # matched: classify() found this kind with insert_exec()
                     full = [sqlx.table_id(cat, s) for s in srcs]
                     for s in full:
                         reads[pkg.name].add(s)
@@ -354,7 +418,7 @@ def assess(packages: list[Package], effort=None, procedures=None):
 
     # ---- package dependencies and migration waves
     written = {w.table: w.package for w in writers}
-    deps = {p.name: set() for p in packages}
+    deps: dict[str, set[str]] = {p.name: set() for p in packages}
     for p in packages:
         for tb in reads[p.name]:
             if tb in written and written[tb] != p.name:
@@ -368,8 +432,8 @@ def assess(packages: list[Package], effort=None, procedures=None):
         if not wave:
             # Packages that depend on each other cannot be ordered: they move together. Packages that
             # only read from the cycle follow in a later wave.
-            def reaches(start, goal, seen, among):
-                return any(n == goal or (n not in seen and not seen.add(n) and reaches(n, goal, seen, among)) for n in deps[start] if n in among)
+            def reaches(start: str, goal: str, seen: set[str], among: frozenset[str]) -> bool:
+                return any(n == goal or (n not in seen and not seen.add(n) and reaches(n, goal, seen, among)) for n in deps[start] if n in among)  # type: ignore[func-returns-value]  # add() gives None: "not" makes it a step that is always taken
             wave = [n for n in remaining if reaches(n, n, set(), frozenset(remaining))] or list(remaining)
             cycles.append(sorted(wave))
         waves.append(sorted(wave))
@@ -378,10 +442,10 @@ def assess(packages: list[Package], effort=None, procedures=None):
 
     # ---- effort
     hpp = effort["hours_per_point"]
-    per_pkg = []
+    per_pkg: list[PackageSummary] = []
     for p in packages:
         its = [i for i in items if i["package"] == p.name]
-        by_mode = defaultdict(float)
+        by_mode: defaultdict[str, float] = defaultdict(float)
         for i in its:
             by_mode[i["mode"]] += i["points"]
         pts = sum(by_mode.values())
@@ -396,14 +460,14 @@ def assess(packages: list[Package], effort=None, procedures=None):
             "wave": next((i + 1 for i, w in enumerate(waves) if p.name in w), 0),
         })
     total_pts = sum(i["points"] for i in items) or 1
-    mode_pts = defaultdict(float)
+    mode_pts: defaultdict[str, float] = defaultdict(float)
     for i in items:
         mode_pts[i["mode"]] += i["points"]
     base_hours = sum(x["hours"] for x in per_pkg)
     hours = base_hours * (1 + effort["project_overhead_pct"] / 100)
     rng = effort["range_pct"] / 100
     manual_hours = (total_pts * effort["manual_baseline_hours_per_point"] + effort["hours_per_package_fixed"] * len(packages)) * (1 + effort["project_overhead_pct"] / 100)
-    totals = {
+    totals: Totals = {
         "packages": len(packages), "tasks": sum(len(p.tasks) for p in packages),
         "components": sum(x["components"] for x in per_pkg), "points": round(total_pts, 1),
         "models": len(writers),

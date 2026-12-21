@@ -8,6 +8,7 @@ reasons along with the text.
 from __future__ import annotations
 
 import re
+import typing
 
 import sqlglot
 from sqlglot import exp
@@ -15,13 +16,13 @@ from sqlglot import exp
 from .sqlx import SQL_ERRORS, is_plain_identifier, snake
 
 
-def translate_expr(expr, dialect):
+def translate_expr(expr: str | None, dialect: str) -> tuple[str, bool]:
     """SSIS expression -> SQL in the target dialect. Returns (sql, confident)."""
     sql, ok, _reasons = translate_expr_ex(expr, dialect)
     return sql, ok
 
 
-def translate_expr_ex(expr, dialect):
+def translate_expr_ex(expr: str | None, dialect: str) -> tuple[str, bool, list[str]]:
     """As translate_expr, plus the reasons why the result is not confident."""
     sql, reasons, variables = _ExprParser(expr).translate()
     try:
@@ -35,34 +36,34 @@ def translate_expr_ex(expr, dialect):
     except SQL_ERRORS:
         reasons = reasons + [f"could not be rewritten for {dialect}"]
     for token, name in variables.items():
-        sql = re.sub(token, lambda _m, n=name: "{{ var('%s', 'null') }}" % n, sql, flags=re.I)
+        sql = re.sub(token, lambda _m, n=name: "{{ var('%s', 'null') }}" % n, sql, flags=re.I)  # type: ignore[misc]  # mypy cannot infer a lambda that binds a default argument
     return sql, not reasons, reasons
 
 
-def _interval_parts(node):
+def _interval_parts(node: exp.Expr) -> tuple[str, str] | None:
     """(amount as text, unit) of an INTERVAL literal, or None."""
     if not isinstance(node, exp.Interval):
         return None
     text = node.this.name if node.this is not None else ""
-    unit = node.unit.name if node.args.get("unit") is not None else ""
+    unit = typing.cast(exp.Expr, node.unit).name if node.args.get("unit") is not None else ""  # unit is args["unit"]: tested in this line
     m = re.fullmatch(r"(-?\d+)\s*([A-Za-z]*)", text.strip())
     if not m or not (unit or m.group(2)):
         return None
     return m.group(1), (unit or m.group(2)).upper()
 
 
-def _for_tsql(tree):
+def _for_tsql(tree: exp.Expr) -> tuple[exp.Expr, list[str]]:
     """Rewrite what T-SQL cannot say as written. Returns (tree, reasons it is still not safe)."""
     reasons = []
 
-    def fix(node):
+    def fix(node: exp.Expr) -> exp.Expr:
         if isinstance(node, exp.Add):
             parts = _interval_parts(node.expression)
             if parts:  # d + interval '5 day' -> DATEADD(DAY, 5, d)
                 return exp.DateAdd(this=node.this, expression=exp.Literal.number(parts[0]), unit=exp.var(parts[1]))
             mul = node.expression
             if isinstance(mul, exp.Mul) and _interval_parts(mul.expression):  # d + (n) * interval '1 day'
-                return exp.DateAdd(this=node.this, expression=mul.this, unit=exp.var(_interval_parts(mul.expression)[1]))
+                return exp.DateAdd(this=node.this, expression=mul.this, unit=exp.var(typing.cast("tuple[str, str]", _interval_parts(mul.expression))[1]))  # not None: tested in the line above
         if isinstance(node, (exp.Cast, exp.TryCast)) and node.to.is_type(*exp.DataType.TEXT_TYPES) and not node.to.expressions:
             node.set("to", exp.DataType.build("VARCHAR(MAX)", dialect="tsql"))
         return node
@@ -75,7 +76,7 @@ def _for_tsql(tree):
     return tree, reasons
 
 
-def ssis_expr(expr):
+def ssis_expr(expr: str | None) -> tuple[str, bool]:
     """SSIS expression -> generic, PostgreSQL-flavoured SQL, before any target dialect is applied. Returns (sql, confident)."""
     sql, reasons, variables = _ExprParser(expr).translate()
     for token, name in variables.items():
@@ -115,15 +116,24 @@ _TOKEN = re.compile(r"""
   | (?P<id>[A-Za-z_][\w$]*)
   | (?P<op>\|\||&&|==|!=|<=|>=|<<|>>|[-+*/%<>!~&|^?:(),])
 """, re.X)
-_BINARY = [  # lowest to highest precedence: (operators, SQL operator or None when it has no safe mapping)
+_BINARY: list[dict[str, str | None]] = [  # lowest to highest precedence: (operators, SQL operator or None when it has no safe mapping)
     ({"||": "or"}), ({"&&": "and"}), ({"|": None}), ({"^": None}), ({"&": None}),
     ({"==": "=", "!=": "<>"}), ({"<": "<", ">": ">", "<=": "<=", ">=": ">="}), ({"<<": None, ">>": None}),
     ({"+": "+", "-": "-"}), ({"*": "*", "/": "/", "%": "%"}),
 ]
 
 
+_Token = tuple[str, str]  # (kind: a group name of _TOKEN, text)
+_Typed = tuple[str, str | None]  # (SQL text, kind of value: "num", "str", "bool" or "date"; None when it is not known)
+
+
 class _ExprParser:
-    def __init__(self, text):
+    # None when the text could not be split into tokens. translate() returns before any other method reads them.
+    toks: list[_Token] | None
+    reasons: list[str]
+    variables: dict[str, str]  # placeholder in the SQL text -> name of the dbt var
+
+    def __init__(self, text: str | None) -> None:
         self.text = (text or "").strip()
         self.toks, self.i, self.reasons, self.variables = [], 0, [], {}
         pos = 0
@@ -135,13 +145,13 @@ class _ExprParser:
                 return
             pos = m.end()
             if m.lastgroup != "ws":
-                self.toks.append((m.lastgroup, m.group()))
+                self.toks.append((typing.cast(str, m.lastgroup), m.group()))  # every alternative of _TOKEN is a named group
 
-    def flag(self, reason):
+    def flag(self, reason: str) -> None:
         if reason not in self.reasons:
             self.reasons.append(reason)
 
-    def translate(self):
+    def translate(self) -> tuple[str, list[str], dict[str, str]]:
         """Returns (sql, reasons, {placeholder: dbt var name})."""
         if self.toks is None:
             return self.text, [f"could not be read near '{self.bad}'"], {}
@@ -154,13 +164,13 @@ class _ExprParser:
         return sql, self.reasons, self.variables
 
     # ---- token helpers
-    def peek(self, value=None):
-        if self.i >= len(self.toks):
+    def peek(self, value: str | None = None) -> _Token | None:
+        if self.i >= len(typing.cast("list[_Token]", self.toks)):
             return None
-        kind, text = self.toks[self.i]
+        kind, text = typing.cast("list[_Token]", self.toks)[self.i]
         return (kind, text) if value is None or (kind == "op" and text == value) else None
 
-    def take(self, value=None):
+    def take(self, value: str | None = None) -> _Token:
         tok = self.peek(value)
         if tok is None:
             raise ValueError(f"expected '{value}'" if value else "unexpected end")
@@ -168,7 +178,7 @@ class _ExprParser:
         return tok
 
     # ---- grammar
-    def ternary(self):
+    def ternary(self) -> _Typed:
         cond, kind = self.binary(0)
         if self.peek("?"):
             self.take("?")
@@ -178,12 +188,12 @@ class _ExprParser:
             return f"case when {cond} then {a} else {b} end", ka or kb
         return cond, kind
 
-    def binary(self, level):
+    def binary(self, level: int) -> _Typed:
         if level == len(_BINARY):
             return self.unary()
         ops = _BINARY[level]
         left, kind = self.binary(level + 1)
-        while self.peek() and self.peek()[0] == "op" and self.peek()[1] in ops:
+        while self.peek() and self.peek()[0] == "op" and self.peek()[1] in ops:  # type: ignore[index]  # peek() is a token: tested first in this line
             op = self.take()[1]
             right, rkind = self.binary(level + 1)
             sql_op = ops[op]
@@ -206,7 +216,7 @@ class _ExprParser:
             left = f"{left} {sql_op} {right}"
         return left, kind
 
-    def unary(self):
+    def unary(self) -> _Typed:
         tok = self.peek()
         if tok is None:
             raise ValueError("unexpected end")
@@ -224,11 +234,11 @@ class _ExprParser:
             operand, _k = self.unary()
             self.flag("bitwise operator ~ has no verified translation")
             return f"~{operand}", "num"
-        if kind == "op" and text == "(" and self.i + 1 < len(self.toks) and self.toks[self.i + 1][1].upper().startswith("DT_"):
+        if kind == "op" and text == "(" and self.i + 1 < len(typing.cast("list[_Token]", self.toks)) and typing.cast("list[_Token]", self.toks)[self.i + 1][1].upper().startswith("DT_"):
             return self.cast()
         return self.primary()
 
-    def cast(self):
+    def cast(self) -> _Typed:
         self.take("(")
         name = self.take()[1].upper()
         args = []
@@ -248,7 +258,7 @@ class _ExprParser:
             sql_type = f"varchar({args[0]})"  # the cast truncates to this length in SSIS
         return f"cast({operand} as {sql_type})", kind
 
-    def primary(self):
+    def primary(self) -> _Typed:
         kind, text = self.take()
         if kind == "num":
             return re.sub(r"[LlFfUu]+$", "", text), "num"
@@ -282,14 +292,14 @@ class _ExprParser:
         raise ValueError(f"unexpected '{text}'")
 
     @staticmethod
-    def column(name):
+    def column(name: str) -> str:
         """A column in the generic SQL the parser writes: quoted unless the name is plain for every target.
 
         A column called User or Order must not be read as a keyword. translate_expr_ex decides the quoting again for its target.
         """
         return name if is_plain_identifier(name) else '"' + name.replace('"', '""') + '"'
 
-    def function(self, name):
+    def function(self, name: str) -> _Typed:
         upper = name.upper()
         self.take("(")
         if upper == "NULL":  # NULL(DT_I4): a typed null
@@ -308,7 +318,7 @@ class _ExprParser:
         self.take(")")
         a = [sql for sql, _k in args]
 
-        def part(i):
+        def part(i: int) -> str | None:
             p = _DATEPARTS.get(a[i].strip("'").lower()) if i < len(a) else None
             if p is None:
                 self.flag(f"date part {a[i] if i < len(a) else '?'} in {upper} has no verified translation")
