@@ -38,8 +38,6 @@ from . import sqlx
 from .assess import catalog_of, comp_tables, dest_table, upstream_components
 
 REF = re.compile(r"#\{([^}]+)\}")
-# output column property that names the input column or lineage id it is made from
-LINK_PROPS = ("SourceInputColumnLineageID", "InputColumnID", "SortColumnId", "AggregationColumnId", "CustomLineageID")
 OPAQUE = {"script_component": "script component", "custom_component": "custom component", "oledb_command": "OLE DB command",
           "data_mining_query": "data mining query", "term_extraction": "term extraction", "term_lookup": "term lookup",
           "fuzzy_lookup": "fuzzy lookup", "unknown": "unrecognised component"}
@@ -223,17 +221,17 @@ class FlowTracer:
         self.pkg, self.task, self.df = pkg, task, task.dataflow
         self.producer = {}  # lineage id -> (component, output name, column name, external name)
         self.input_lineage = {}  # input column refId -> lineage id
-        self.replacements = {}  # lineage id -> [(derived column component, column name, props)]: replaced in place
+        self.replacements = {}  # lineage id -> [(component, column name, ColumnFacts)]: replaced in place
         self._before = {}  # component ref -> refs of everything upstream of it
         for c in self.df.components.values():
             for lid, (output, name, external) in c.out_ids.items():
                 self.producer[lid] = (c, output, name, external)
-            for ref, name, lid, props in c.in_lineage:
+            for ref, name, lid, facts in c.input_columns():
                 self.input_lineage[ref] = lid
-                if ((c.kind == "derived" and (props.get("Expression") or props.get("FriendlyExpression")))
-                        or (c.kind in ("lookup", "fuzzy_lookup") and props.get("CopyFromReferenceColumn"))
-                        or (c.kind in OPAQUE and props.get("usageType") == "readWrite")):
-                    self.replacements.setdefault(lid, []).append((c, name, props))
+                if ((c.kind == "derived" and facts.text)
+                        or (c.kind in ("lookup", "fuzzy_lookup") and facts.reference_column)
+                        or (c.kind in OPAQUE and facts.read_write)):
+                    self.replacements.setdefault(lid, []).append((c, name, facts))
 
     def upstream(self, ref):
         if ref not in self._before:
@@ -252,14 +250,14 @@ class FlowTracer:
         if hit is None:
             return Trace(notes=[f"column id not found in the data flow: {lid[-60:]}"])
         comp, output, name, external = hit
-        column = next((p for o in comp.outputs if o.name == output for n, _dt, p in o.columns if n == name), {})
+        column = comp.facts(output, name)
         cat = catalog_of(self.pkg.connections.get(comp.connection))
 
         if comp.kind in ("source", "file_source"):
             return self._from_source(comp, external or name, cat)
-        if comp.kind in ("lookup", "fuzzy_lookup") and column.get("CopyFromReferenceColumn"):
-            return self._from_lookup(comp, column["CopyFromReferenceColumn"], cat)
-        if comp.kind in OPAQUE and not any(column.get(p) for p in LINK_PROPS):
+        if comp.kind in ("lookup", "fuzzy_lookup") and column.reference_column:
+            return self._from_lookup(comp, column.reference_column, cat)
+        if comp.kind in OPAQUE and not column.links:
             # The component computes this column in code the package does not expose. It can only use
             # the columns it reads, so those are the candidates.
             inputs = [l for _r, _n, l, _p in comp.in_lineage]
@@ -267,17 +265,18 @@ class FlowTracer:
                 return Trace(via=[comp.name], notes=[f"computed by {OPAQUE[comp.kind]} '{comp.name}', which reads no input columns"])
             out = self._combine(inputs, comp, seen).demoted(
                 f"computed by {OPAQUE[comp.kind]} '{comp.name}' from some of the columns it reads; {VERIFY}")
-            if comp.kind == "term_lookup" and comp.props.get("RefTermTable") and comp.props.get("RefTermColumn"):
-                out.possible.add(f"{_reference_table(cat, _unescape(comp.props['RefTermTable']))}.{comp.props['RefTermColumn']}")
+            if comp.kind == "term_lookup" and comp.term_reference:
+                table, term_column = comp.term_reference
+                out.possible.add(f"{_reference_table(cat, _unescape(table))}.{term_column}")
             return out
         if comp.kind == "derived":
             return self._from_expression(comp, column, f"derived column '{name}' in '{comp.name}'", seen)
         if comp.kind == "union":
-            refs = [l for _r, _n, l, p in comp.in_lineage if p.get("OutputColumnLineageID", "").strip("#{}") == lid]
+            refs = [l for _r, _n, l, facts in comp.input_columns() if facts.feeds == lid]
             if not refs:
                 return Trace(notes=[f"union '{comp.name}' maps no input to this column"])
             return self._combine(refs, comp, seen, via=False)
-        links = [column[p].strip("#{}") for p in LINK_PROPS if column.get(p) and column[p].strip("#{}") != "0"]  # 0: no column
+        links = [link for link in column.links if link != "0"]  # 0: no column
         if links:  # conversion, merge join, sort, aggregate: the property names the input column
             refs = [self.input_lineage.get(x, x) for x in links]
             return self._combine(refs, comp, seen, via=comp.kind in ("convert", "aggregate"))
@@ -292,10 +291,9 @@ class FlowTracer:
             out.add(self.trace(ref, reader.ref, seen))
         return out
 
-    def _from_expression(self, comp, props, label, seen):
+    def _from_expression(self, comp, facts, label, seen):
         """A derived column expression: the columns it reads, or its text when it reads none."""
-        raw, friendly = props.get("Expression") or "", props.get("FriendlyExpression") or ""
-        text = friendly or raw
+        raw, text = facts.expression, facts.text
         if not text:
             return Trace(via=[comp.name], notes=[f"{label} has no expression"])
         refs = REF.findall(raw)
@@ -330,12 +328,12 @@ class FlowTracer:
             out.add(self._replacement(*writer, seen))
         return out.demoted(f"replaced in {len(writers)} places whose order the data flow does not fix; {VERIFY}")
 
-    def _replacement(self, comp, name, props, seen):
+    def _replacement(self, comp, name, facts, seen):
         """The value a component writes over one of its input columns."""
         if comp.kind == "derived":
-            return self._from_expression(comp, props, f"the replacement of '{name}' in '{comp.name}'", seen)
-        if props.get("CopyFromReferenceColumn"):
-            return self._from_lookup(comp, props["CopyFromReferenceColumn"], catalog_of(self.pkg.connections.get(comp.connection)))
+            return self._from_expression(comp, facts, f"the replacement of '{name}' in '{comp.name}'", seen)
+        if facts.reference_column:
+            return self._from_lookup(comp, facts.reference_column, catalog_of(self.pkg.connections.get(comp.connection)))
         # a script or custom component that may write the column: it can only use the columns it reads
         return self._combine([l for _r, _n, l, _p in comp.in_lineage], comp, seen).demoted(
             f"'{name}' can be changed by {OPAQUE[comp.kind]} '{comp.name}', which reads these columns; {VERIFY}")
@@ -348,11 +346,11 @@ class FlowTracer:
 
     def _from_source_as_designed(self, comp, external, cat):
         tables = comp_tables(self.pkg, comp)
-        if comp.kind == "file_source" or not comp.props.get("SqlCommand"):
+        if comp.kind == "file_source" or not comp.query:
             if tables:
                 return Trace(sources={f"{tables[0]}.{external}"})
             return Trace(notes=[f"source '{comp.name}' names no table" + (f": {comp.dynamic}" if comp.dynamic else "")])
-        command = comp.props["SqlCommand"]
+        command = comp.query
         if sqlx.source_kind(command) == "proc":
             from .procs import called_procedure
             return Trace(sources={f"procedure {called_procedure(command) or '?'}.{external}"})
@@ -360,13 +358,13 @@ class FlowTracer:
 
     def _from_lookup(self, comp, ref_column, cat):
         if comp.kind == "fuzzy_lookup":
-            table = _unescape(comp.props.get("ReferenceTableName"))
+            table = _unescape(comp.reference_table)
             if table:
                 return Trace(sources={f"{_reference_table(cat, table)}.{ref_column}"}, via=[comp.name])
             return Trace(via=[comp.name], notes=[f"fuzzy lookup '{comp.name}' names no reference table"])
-        if str(comp.props.get("ConnectionType", "0")) == "1":
+        if comp.reads_cache:
             return self._from_cache(comp, ref_column)
-        command = comp.props.get("SqlCommand")
+        command = comp.query
         if command:
             return Trace(via=[comp.name]).add(query_column_trace(command, ref_column, cat, f"lookup '{comp.name}'"))
         tables = comp_tables(self.pkg, comp)
@@ -380,8 +378,8 @@ class FlowTracer:
         for task in self.pkg.tasks:
             for c in (task.dataflow.components.values() if task.dataflow else []):
                 if c.kind == "cache_transform" and c.connection == comp.connection:
-                    for _r, name, lid, props in c.in_lineage:
-                        if (props.get("CacheColumnName") or name) == ref_column:
+                    for _r, name, lid, facts in c.input_columns():
+                        if (facts.cache_column or name) == ref_column:
                             fills.append((task, c, lid))
         if not fills:
             return Trace(via=[comp.name], notes=[f"lookup '{comp.name}' reads cache connection '{comp.connection}', which nothing in this package fills"])
@@ -402,9 +400,10 @@ class FlowTracer:
             return [_row(column="*", found=Trace(notes=[f"destination '{dest.name}' records no column mapping"]), **where)]
         # An input column that is mapped to no table column is not written. Without any mapping
         # in the package, the pipeline column name is all there is.
-        any_mapped = any(props.get("externalColumn") for _r, _n, _l, props in dest.in_lineage)
-        return [_row(column=props.get("externalColumn") or name, found=self.trace(lid, dest.ref), **where)
-                for _ref, name, lid, props in dest.in_lineage if props.get("externalColumn") or not any_mapped]
+        columns = dest.input_columns()
+        any_mapped = any(facts.external_column for _r, _n, _l, facts in columns)
+        return [_row(column=facts.external_column or name, found=self.trace(lid, dest.ref), **where)
+                for _ref, name, lid, facts in columns if facts.external_column or not any_mapped]
 
 
 def _row(package, task, target, column, found, plain=True, component="", remark=""):
@@ -602,7 +601,7 @@ def _command_rows(tracer, comp):
     the command is something else (a procedure call, several statements).
     """
     marks = iter(range(10_000))
-    command = PARAMETER_MARK.sub(lambda m: f"@parameter_{next(marks)}" if m.group() == "?" else m.group(), comp.props.get("SqlCommand") or "")
+    command = PARAMETER_MARK.sub(lambda m: f"@parameter_{next(marks)}" if m.group() == "?" else m.group(), comp.query)
     try:
         statements = [s for s in sqlglot.parse(command, read="tsql") if s is not None]
     except Exception:
@@ -611,7 +610,7 @@ def _command_rows(tracer, comp):
         return None
     ast, pkg, task = statements[0], tracer.pkg, tracer.task
     cat = catalog_of(pkg.connections.get(comp.connection))
-    mapped = {props["externalColumn"].lower(): lid for _r, _n, lid, props in comp.in_lineage if props.get("externalColumn")}
+    mapped = {facts.external_column.lower(): lid for _r, _n, lid, facts in comp.input_columns() if facts.external_column}
     if isinstance(ast, exp.Update):
         target = sqlx._update_target(ast)
         assignments = [(eq.this.name, eq.expression) for eq in ast.expressions if isinstance(eq, exp.EQ)]

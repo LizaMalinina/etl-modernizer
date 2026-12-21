@@ -117,9 +117,9 @@ NAMES = {"fabric": "Microsoft Fabric", "tsql": "SQL Server", "snowflake": "Snowf
 
 
 def render(result, gen, crypto_rows, dialect, title="SSIS migration assessment"):
-    n_tests = sum(len(m["tests"]) for m in gen.models)
+    n_tests = sum(len(m.tests) for m in gen.models)
     return TEMPLATE.render(
         title=title, today=date.today().isoformat(), dialect=NAMES.get(dialect, dialect), t=result["totals"], packages=result["packages"],
         orchestrators=result["orchestrators"], hotspots=result["hotspots"], lineage=lineage_svg(result["edges"]),
-        models=sorted(gen.models, key=lambda m: (m["folder"], m["name"])), n_sources=sum(len(s["tables"]) for s in gen.sources.values()),
+        models=sorted(gen.models, key=lambda m: (m.folder, m.name)), n_sources=sum(len(s["tables"]) for s in gen.sources.values()),
         n_tests=n_tests, n_snapshots=len(gen.snapshots), n_singular=len(gen.tests), crypto=crypto_rows, effort=result["effort"])

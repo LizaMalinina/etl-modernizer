@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import textwrap
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import sqlglot
@@ -11,7 +12,6 @@ import yaml
 from sqlglot import exp
 
 from . import reconcile, sqlx, ssisexpr, standin
-from .dtsx import lookup_no_match
 from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
 
 AGG = {"count": "count({c})", "count all": "count(*)", "count distinct": "count(distinct {c})", "sum": "sum({c})", "avg": "avg({c})",
@@ -31,6 +31,325 @@ SOURCE_PROBLEMS = {
 
 def ind(s, n=4):
     return textwrap.indent(s, " " * n)
+
+
+@dataclass
+class Model:
+    """One draft dbt model: the SQL it is made of and what a person still has to do."""
+    name: str
+    folder: str  # staging | intermediate | marts
+    package: str  # the SSIS package and task it was converted from
+    task: str
+    table: str  # the table whose load it replaces, as catalog.schema.table
+    config: dict = field(default_factory=lambda: {"materialized": "table"})
+    ctes: list = field(default_factory=list)  # [(name, SQL)], in order
+    last: str = ""  # the CTE the model selects from
+    cols: list | None = None  # its column names; None when they are not known
+    final_cols: list = field(default_factory=list)  # [(pipeline column, table column)] from the destination's mapping
+    col_types: dict = field(default_factory=dict)  # column -> SSIS type code or check class, where known
+    key: list = field(default_factory=list)  # columns that identify a row, where the package says so
+    gap_cols: list = field(default_factory=list)  # select expressions for columns other models read but the flow does not make
+    tests: list = field(default_factory=list)  # [(column, dbt test)]
+    notes: list = field(default_factory=list)  # open points, written as TODO lines
+    rank: int = 0  # 0 AUTO, 1 REVIEW, 2 MANUAL WORK NEEDED
+    extras: dict = field(default_factory=dict)  # "scd": roles of a slowly changing dimension; "self_ref": lookup on its own table
+
+
+@dataclass
+class Step:
+    """One component on the path being built, and what reaches it."""
+    c: object  # the component
+    ref: str
+    out: str | None  # the output the path leaves the component through
+    key: tuple  # what the CTE is remembered under
+    ups: list  # CTE names of everything that feeds the component, in the order of the package's paths
+    prev: str | None  # the first of them
+    pcols: list | None  # its column names; None when they are not known
+    cat: str  # catalog of the component's connection
+    wkey: str  # scoring key, shared with the assessment
+
+
+class Flow:
+    """The chain of CTEs for one path of a data flow. One method per kind of component."""
+
+    PASS_THROUGH = ("sort", "multicast", "rowcount")  # do not change the rows a set-based model reads
+
+    def __init__(self, gen, pkg, task, me):
+        self.gen, self.pkg, self.task, self.df, self.me = gen, pkg, task, task.dataflow, me
+        self.q, self.sqltype, self.placeholder, self.dialect = gen.q, gen.sqltype, gen.placeholder, gen.dialect
+        self.ctes, self.notes, self.tests, self.extras = [], [], [], {}
+        self.names, self.cols_of, self.rank, self.used = {}, {}, 0, set()
+        self.handlers = {"source": self.source, "file_source": self.file_source, "derived": self.derived, "lookup": self.lookup,
+                         "split": self.split, "aggregate": self.aggregate, "convert": self.convert, "union": self.union,
+                         "merge_join": self.merge_join, "scd": self.dimension}
+
+    def result(self, end_ref, end_out):
+        """(ctes, last_cte, cols, notes, tests, rank, extras) for the chain ending at end_ref."""
+        last = self.build(end_ref, end_out)
+        return self.ctes, last, self.cols_of.get(last), self.notes, self.tests, self.rank, self.extras
+
+    # ---- bookkeeping
+    def add(self, key, name, sql, cols):
+        """Add a CTE and return its name, which is unique in the model and a plain identifier."""
+        n = sqlx.snake(name)
+        if not sqlx.is_plain_identifier(n):  # a CTE name must not start with a digit or be a reserved word
+            n = f"step_{n}"
+        base, i = n, 2
+        while n in self.used:
+            n, i = f"{base}_{i}", i + 1
+        self.used.add(n)
+        self.ctes.append((n, sql))
+        self.names[key], self.cols_of[n] = n, cols
+        return n
+
+    def manual(self, note=None):
+        """The model cannot be right as generated."""
+        if note:
+            self.notes.append(note)
+        self.rank = 2
+
+    def conv(self, sql, cat):
+        """T-SQL of a component -> target SQL. A statement that could not be converted makes the model manual work."""
+        out, tree = self.gen.conv(sql, cat, self.me, self.notes)
+        if self.gen.conv_failed:
+            self.manual()
+        return out, tree
+
+    def resolve(self, tid):
+        return self.gen.resolve(tid, self.me)
+
+    # ---- walking the path
+    def build(self, ref, out=None):
+        """Name of the CTE that holds the rows leaving component `ref` through output `out`."""
+        c = self.df.components[ref]
+        redirect = c.kind == "lookup" and c.lookup.no_match == "redirect"
+        key = (ref, out if c.kind == "split" or redirect else None)
+        if key in self.names:
+            return self.names[key]
+        ups = [self.build(a, o) for a, o in self.df.upstream(ref)]
+        prev = ups[0] if ups else None
+        s = Step(c, ref, out, key, ups, prev, self.cols_of.get(prev), catalog_of(self.pkg.connections.get(c.connection)), component_key(c))
+        self.rank = max(self.rank, RANK[WEIGHTS[s.wkey][1]])
+        dyn = sorted(k for k in self.task.prop_expressions if k.startswith(f"[{c.name}]."))
+        if dyn:
+            self.manual(f"'{c.name}': {', '.join(dyn)} is set by an expression at run time; the design-time value was used")
+        if c.dynamic:
+            self.manual(f"'{c.name}': {c.dynamic}")
+        if c.kind in ("source", "file_source"):
+            return self.handlers[c.kind](s)
+        if prev is None:
+            self.manual(f"'{c.name}' has no input in the package: connect it to a source")
+            expected = [(nm, c.in_types.get(nm, "")) for nm, _p in c.in_cols]
+            return self.add(key, c.name, self.placeholder(expected, f"'{c.name}' has no input in the package"), [nm for nm, _dt in expected] or None)
+        if c.kind in self.PASS_THROUGH:
+            self.names[key] = prev
+            return prev
+        return self.handlers.get(c.kind, self.unconverted)(s)
+
+    # ---- one handler per kind of component. Each returns the name of the CTE it added.
+    def source(self, s):
+        c = s.c
+        out_cols = [(x[0], x[1]) for o in c.outputs for x in o.columns]
+        if s.wkey in SOURCE_PROBLEMS:
+            raw = " ".join(c.query.split())[:200]
+            self.notes.append(f"source '{c.name}' {SOURCE_PROBLEMS[s.wkey]}: replace the placeholder with a model or source that returns its columns")
+            sql = self.placeholder(out_cols, f"source '{c.name}' {SOURCE_PROBLEMS[s.wkey]}" + (f"; original: {raw}" if raw else ""))
+            return self.add(s.key, c.name, sql, [n for n, _dt in out_cols] or None)
+        if c.query:
+            sql, tree = self.conv(c.query, s.cat)
+            cols = sqlx.select_columns(tree) if not isinstance(tree, str) else None
+        else:
+            tid = comp_tables(self.pkg, c)[0]
+            cols = [n for n, _dt in out_cols] or None
+            sql = f"select {', '.join(self.q(x) for x in cols) if cols else '*'}\nfrom {self.resolve(tid)}"
+        return self.add(s.key, c.name, sql, cols)
+
+    def file_source(self, s):
+        c = s.c
+        tid = comp_tables(self.pkg, c)[0]
+        self.notes.append(f"'{c.name}' reads a file: land it in a table with an ingestion step first (source {tid.split('.')[-1]})")
+        cols = [x[0] for o in c.outputs for x in o.columns] or None
+        return self.add(s.key, c.name, f"select *\nfrom {self.resolve(tid)}", cols)
+
+    def derived(self, s):
+        c, prev, pcols = s.c, s.prev, s.pcols
+        exprs, new, replaced = [], [], {}
+
+        def tr(name, raw):
+            sql, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
+            if not ok:
+                self.manual(f"expression for {name} needs review ({'; '.join(why)}): {raw}")
+            return sql
+
+        for made in c.derivations:
+            if made.replaces:  # "replace column": the expression sits on the input column
+                replaced[made.column] = tr(made.column, made.expression)
+            else:
+                exprs.append(f"{tr(made.column, made.expression or 'null')} as {self.q(made.column)}")
+                new.append(made.column)
+        if replaced and pcols:
+            base = [f"{replaced[n]} as {self.q(n)}" if n in replaced else self.q(n) for n in pcols]
+            return self.add(s.key, c.name, "select\n" + ind(",\n".join(base + exprs)) + f"\nfrom {prev}", pcols + new)
+        if replaced:  # column list unknown, so the old column cannot be removed safely
+            exprs += [f"{sql} as {self.q(n + '__replaced')}" for n, sql in replaced.items()]
+            self.manual(f"'{c.name}' replaces {', '.join(replaced)} in place, but the incoming column list is unknown: "
+                        "the new values are in <column>__replaced; swap them in by hand")
+        return self.add(s.key, c.name, "select\n    *,\n" + ind(",\n".join(exprs)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
+
+    def lookup(self, s):
+        c, prev, pcols = s.c, s.prev, s.pcols
+        lookup = c.lookup
+        joins, copies, no_match = list(lookup.joins), list(lookup.copies), lookup.no_match
+        rt = comp_tables(self.pkg, c)
+        if s.wkey == "lookup_cache":
+            ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
+            self.notes.append(f"lookup '{c.name}' reads cache connection '{c.connection}', which a Cache Transform fills at run time: "
+                              "replace the placeholder with the model that holds those rows")
+            ref_sql = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], f"reference rows of cache connection '{c.connection}'")) + "\n)"
+        elif c.query:
+            rsql, _ = self.conv(c.query, s.cat)
+            ref_sql = "(\n" + ind(rsql) + "\n)"
+        elif rt:
+            ref_sql = self.resolve(rt[0])
+        else:
+            self.manual(f"lookup '{c.name}': reference table not found in the package")
+            ref_sql = "(\n" + ind(self.placeholder([(b, "") for _a, b in joins + copies], f"reference rows of lookup '{c.name}'")) + "\n)"
+        if "{{ this }}" in ref_sql:
+            # the flow looks up its own target ("only new rows"): the target is empty on the first run
+            ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
+            empty = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], "first run: the target does not exist yet")) + "\n)"
+            ref_sql = "{% if is_incremental() %}" + ref_sql + "{% else %}" + empty + "{% endif %}"
+            self.extras["self_ref"] = c.name
+        if not joins:
+            self.manual(f"lookup '{c.name}': join columns not found in the package")
+        on = " and ".join(f"p.{self.q(a)} = r.{self.q(b)}" for a, b in joins) or "1 = 1 /* TODO join keys */"
+        if no_match == "redirect" and s.out is not None and "no match" in s.out.lower():
+            # rows that found no reference row leave through the no-match output
+            where = f"\nwhere r.{self.q(joins[0][1])} is null" if joins else "\nwhere 1 = 0 /* TODO no-match rows need the join keys */"
+            return self.add(s.key, f"{c.name} no match", f"select\n    p.*\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}{where}", pcols)
+        sel = "".join(f",\n    r.{self.q(b)} as {self.q(a)}" for a, b in copies)
+        if no_match in ("redirect", "error_output"):
+            # unmatched rows leave through another output, so only matched rows continue on this path
+            if no_match == "error_output":
+                self.notes.append(f"lookup '{c.name}' sent unmatched rows to its error output: they are dropped here; add a test if they matter")
+            sql = f"select\n    p.*{sel}\nfrom {prev} as p\ninner join {ref_sql} as r\n    on {on}"
+        else:
+            # "ignore": unmatched rows continue with NULLs (warn). "fail": every row had to match (error).
+            if len(rt) == 1 and rt[0] in self.gen.by_table and len(joins) == 1:
+                rel = {"arguments": {"to": "ref('%s')" % self.gen.by_table[rt[0]].model, "field": joins[0][1]}}
+                if no_match == "ignore":
+                    rel["config"] = {"severity": "warn"}
+                self.tests.append((joins[0][0], {"relationships": rel}))
+            sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
+        return self.add(s.key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
+
+    def split(self, s):
+        c = s.c
+        conds = []
+        for output, raw in c.conditions:
+            sql, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
+            if not ok:
+                self.rank = 2
+                self.notes.append(f"split condition '{output}' needs review ({'; '.join(why)}): {raw}")
+            conds.append((output, sql))
+        mine = dict(conds).get(s.out)
+        where = mine if mine else ("not (" + " or ".join(f"coalesce({sql}, false)" if self.dialect not in ("tsql", "fabric") else sql for _n, sql in conds) + ")" if conds else "1 = 1")
+        return self.add(s.key, f"{c.name} {s.out or ''}", f"select *\nfrom {s.prev}\nwhere {where}", s.pcols)
+
+    def aggregate(self, s):
+        c = s.c
+        groups, aggs = [], []
+        for agg in c.aggregations:
+            source = agg.source or agg.column
+            if agg.function == "group by":
+                groups.append((source, agg.column))
+            elif agg.function in AGG:
+                aggs.append((AGG[agg.function].format(c=self.q(source)), agg.column))
+            else:  # a function this tool does not know: say so, do not put a sum in its place
+                aggs.append((f"null /* TODO aggregation {agg.function} of {source} */", agg.column))
+                self.manual(f"aggregate '{c.name}': column {agg.column} uses an aggregation this tool does not know ({agg.function})")
+        sel = [f"{self.q(src)} as {self.q(n)}" if src != n else self.q(src) for src, n in groups] + [f"{a} as {self.q(n)}" for a, n in aggs]
+        sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {s.prev}" + ("\ngroup by " + ", ".join(self.q(src) for src, _ in groups) if groups else "")
+        return self.add(s.key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])
+
+    def convert(self, s):
+        c, pcols = s.c, s.pcols
+        ex, new = [], []
+        for made in c.conversions:
+            ex.append(f"cast({self.q(made.source)} as {self.sqltype(made.code, c.stated_type(made.output, made.column))}) as {self.q(made.column)}")
+            new.append(made.column)
+        return self.add(s.key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {s.prev}", (pcols + new) if pcols else None)
+
+    def union(self, s):
+        """Union All maps each input's columns to its output columns by name; unmapped ones are NULL."""
+        c = s.c
+        out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
+        branches, mapped_all = [], bool(out_cols)
+        for (a, o), u in zip(self.df.upstream(s.ref), s.ups):
+            mapping = c.union_mapping(self.df.edge_inputs.get((a, o, s.ref)))
+            if out_cols and mapping:
+                sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
+                       else f"cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in out_cols]
+                branches.append("select\n" + ind(",\n".join(sel)) + f"\nfrom {u}")
+            else:
+                mapped_all = False
+                branches.append(f"select * from {u}")
+        return self.add(s.key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt, _stated in out_cols] if mapped_all else s.pcols)
+
+    def merge_join(self, s):
+        c, ups, prev = s.c, s.ups, s.prev
+        join = c.merge_join
+        arrives = {self.df.edge_inputs.get((a, o, s.ref)): u for (a, o), u in zip(self.df.upstream(s.ref), ups)}
+        sided = len(ups) == 2 and bool(join.left) and join.left in arrives and join.right in arrives
+        # the left input is the one a left join keeps; without the input names the order of the paths is all there is
+        left, right = (arrives[join.left], arrives[join.right]) if sided else (prev, ups[1] if len(ups) > 1 else prev)
+        if sided and join.keys:
+            # SSIS joins on the first sort key columns of the two inputs, and the package states them
+            compare = "is not distinct from" if join.nulls_match else "="
+            on = " and ".join(f"a.{self.q(a)} {compare} b.{self.q(b)}" for a, b in join.keys)
+            if join.nulls_match:
+                self.notes.append(f"merge join '{c.name}': a NULL key matches a NULL key, as the package sets it (is not distinct from); "
+                                  "use = if the keys are never NULL")
+        else:
+            # the join condition is a TODO, so the model cannot be right as generated
+            unfed = [name for name in (join.left, join.right) if name and name not in arrives]
+            if unfed:
+                self.manual(f"merge join '{c.name}': nothing is connected to its {' and '.join(unfed)} in the package: connect it, then fill in the join")
+            else:
+                self.manual(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
+            on = "1 = 1 /* TODO join keys */"
+        if sided and join.columns:
+            made = [f"{'a' if side == 'left' else 'b'}.{self.q(source)}" + (f" as {self.q(name)}" if source != name else "") for name, side, source in join.columns]
+            select, out_cols = "select\n" + ind(",\n".join(made)), [name for name, _side, _source in join.columns]
+        else:
+            select, out_cols = "select a.*, b.*", None
+        return self.add(s.key, c.name, f"{select}\nfrom {left} as a\n{join.join_type} join {right} as b\n    on {on}", out_cols)
+
+    def dimension(self, s):
+        """Slowly changing dimension: the rows pass through; the history is kept by a snapshot of the model."""
+        roles = s.c.dimension_roles
+        self.extras["scd"] = {"key": list(roles.key), "type1": list(roles.type1), "type2": list(roles.type2), "fixed": list(roles.fixed)}
+        for k in roles.key:
+            self.tests.append((k, "unique"))
+            self.tests.append((k, "not_null"))
+        self.notes.append(f"slowly changing dimension: history columns {list(roles.type2)} are tracked by snapshot {self.me}_snapshot; "
+                          f"this model holds current values. Decide whether consumers read the model or the snapshot")
+        self.names[s.key] = s.prev
+        return s.prev
+
+    def unconverted(self, s):
+        """Script component, OLE DB command, custom or unknown component: say so, and let the rows pass."""
+        c, prev, pcols = s.c, s.prev, s.pcols
+        n = c.script_lines
+        self.notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
+        # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
+        have = {x.lower() for x in pcols or []}
+        added = list(dict.fromkeys((nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
+        extra = "".join(f",\n    cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in added)
+        if added:
+            self.notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt, _stated in added)}: emitted as nulls")
+        return self.add(s.key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
+                        (pcols + [nm for nm, _dt, _stated in added]) if pcols else None)
 
 
 class Generator:
@@ -95,9 +414,8 @@ class Generator:
                 for t in pkg.tasks:
                     for c in (t.dataflow.components.values() if t.dataflow else []):
                         if c.kind == "destination" and c.col_map:
-                            raw = c.props.get("OpenRowset") or c.props.get("TableOrViewName")
-                            if raw:
-                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(raw)).lower()
+                            if c.table_name:
+                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(c.table_name)).lower()
                                 known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
             # A DDL script that names no catalog describes the table of that schema and name in every catalog
             # the estate uses; one that names it describes that table only.
@@ -144,247 +462,14 @@ class Generator:
     # ------------------------------------------------------------ data flows
     def build_flow(self, pkg, task, end_ref, end_out, me):
         """Return (ctes, last_cte, cols, notes, tests, rank, extras) for the chain ending at end_ref."""
-        df = task.dataflow
-        ctes, notes, tests, extras = [], [], [], {}
-        names, cols_of, rank = {}, {}, [0]
-        used = set()
-
-        def uniq(n):
-            base, i = n, 2
-            while n in used:
-                n, i = f"{base}_{i}", i + 1
-            used.add(n)
-            return n
-
-        def add(key, name, sql, cols):
-            n = sqlx.snake(name)
-            if not sqlx.is_plain_identifier(n):  # a CTE name must not start with a digit or be a reserved word
-                n = f"step_{n}"
-            n = uniq(n)
-            ctes.append((n, sql))
-            names[key], cols_of[n] = n, cols
-            return n
-
-        def build(ref, out=None):
-            c = df.components[ref]
-            no_match = lookup_no_match(c) if c.kind == "lookup" else ""
-            redirect = no_match == "redirect"
-            key = (ref, out if c.kind == "split" or redirect else None)
-            if key in names:
-                return names[key]
-            ups = [build(a, o) for a, o in df.upstream(ref)]
-            prev = ups[0] if ups else None
-            pcols = cols_of.get(prev)
-            wkey = component_key(c)
-            rank[0] = max(rank[0], RANK[WEIGHTS[wkey][1]])
-            cat = catalog_of(pkg.connections.get(c.connection))
-            dyn = sorted(k for k in task.prop_expressions if k.startswith(f"[{c.name}]."))
-            if dyn:
-                notes.append(f"'{c.name}': {', '.join(dyn)} is set by an expression at run time; the design-time value was used")
-                rank[0] = 2
-            if c.dynamic:
-                notes.append(f"'{c.name}': {c.dynamic}")
-                rank[0] = 2
-            if c.kind == "source":
-                out_cols = [(x[0], x[1]) for o in c.outputs for x in o.columns]
-                if wkey in SOURCE_PROBLEMS:
-                    raw = " ".join((c.props.get("SqlCommand") or "").split())[:200]
-                    notes.append(f"source '{c.name}' {SOURCE_PROBLEMS[wkey]}: replace the placeholder with a model or source that returns its columns")
-                    sql = self.placeholder(out_cols, f"source '{c.name}' {SOURCE_PROBLEMS[wkey]}" + (f"; original: {raw}" if raw else ""))
-                    return add(key, c.name, sql, [n for n, _dt in out_cols] or None)
-                if c.props.get("SqlCommand"):
-                    sql, tree = self.conv(c.props["SqlCommand"], cat, me, notes)
-                    if self.conv_failed:
-                        rank[0] = 2
-                    cols = sqlx.select_columns(tree) if not isinstance(tree, str) else None
-                else:
-                    tid = comp_tables(pkg, c)[0]
-                    cols = [n for n, _dt in out_cols] or None
-                    sql = f"select {', '.join(self.q(x) for x in cols) if cols else '*'}\nfrom {self.resolve(tid, me)}"
-                return add(key, c.name, sql, cols)
-            if c.kind == "file_source":
-                tid = comp_tables(pkg, c)[0]
-                notes.append(f"'{c.name}' reads a file: land it in a table with an ingestion step first (source {tid.split('.')[-1]})")
-                cols = [x[0] for o in c.outputs for x in o.columns] or None
-                return add(key, c.name, f"select *\nfrom {self.resolve(tid, me)}", cols)
-            if prev is None:
-                notes.append(f"'{c.name}' has no input in the package: connect it to a source")
-                rank[0] = 2
-                expected = [(nm, c.in_types.get(nm, "")) for nm, _p in c.in_cols]
-                return add(key, c.name, self.placeholder(expected, f"'{c.name}' has no input in the package"), [nm for nm, _dt in expected] or None)
-            if c.kind in ("sort", "multicast", "rowcount"):
-                names[key] = prev
-                return prev
-            if c.kind == "derived":
-                exprs, new, replaced = [], [], {}
-
-                def tr(name, raw):
-                    s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
-                    if not ok:
-                        notes.append(f"expression for {name} needs review ({'; '.join(why)}): {raw}")
-                        rank[0] = 2
-                    return s
-
-                for o in c.outputs:
-                    for name, _dt, p in o.columns:
-                        exprs.append(f"{tr(name, p.get('FriendlyExpression') or p.get('Expression') or 'null')} as {self.q(name)}")
-                        new.append(name)
-                for name, p in c.in_cols:  # "replace column": the expression sits on the input column
-                    raw = p.get("FriendlyExpression") or p.get("Expression")
-                    if raw:
-                        replaced[name] = tr(name, raw)
-                if replaced and pcols:
-                    base = [f"{replaced[n]} as {self.q(n)}" if n in replaced else self.q(n) for n in pcols]
-                    return add(key, c.name, "select\n" + ind(",\n".join(base + exprs)) + f"\nfrom {prev}", pcols + new)
-                if replaced:  # column list unknown, so the old column cannot be removed safely
-                    exprs += [f"{s} as {self.q(n + '__replaced')}" for n, s in replaced.items()]
-                    notes.append(f"'{c.name}' replaces {', '.join(replaced)} in place, but the incoming column list is unknown: "
-                                 "the new values are in <column>__replaced; swap them in by hand")
-                    rank[0] = 2
-                return add(key, c.name, "select\n    *,\n" + ind(",\n".join(exprs)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
-            if c.kind == "lookup":
-                joins = [(n, p["JoinToReferenceColumn"]) for n, p in c.in_cols if p.get("JoinToReferenceColumn")]
-                copies = [(n, p.get("CopyFromReferenceColumn", n)) for o in c.outputs for n, _dt, p in o.columns if "no match" not in (o.name or "").lower()]
-                rt = comp_tables(pkg, c)
-                if wkey == "lookup_cache":
-                    ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
-                    notes.append(f"lookup '{c.name}' reads cache connection '{c.connection}', which a Cache Transform fills at run time: "
-                                 "replace the placeholder with the model that holds those rows")
-                    ref_sql = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], f"reference rows of cache connection '{c.connection}'")) + "\n)"
-                elif c.props.get("SqlCommand"):
-                    rsql, _ = self.conv(c.props["SqlCommand"], cat, me, notes)
-                    if self.conv_failed:
-                        rank[0] = 2
-                    ref_sql = "(\n" + ind(rsql) + "\n)"
-                elif rt:
-                    ref_sql = self.resolve(rt[0], me)
-                else:
-                    notes.append(f"lookup '{c.name}': reference table not found in the package")
-                    rank[0] = 2
-                    ref_sql = "(\n" + ind(self.placeholder([(b, "") for _a, b in joins + copies], f"reference rows of lookup '{c.name}'")) + "\n)"
-                if "{{ this }}" in ref_sql:
-                    # the flow looks up its own target ("only new rows"): the target is empty on the first run
-                    ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
-                    empty = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], "first run: the target does not exist yet")) + "\n)"
-                    ref_sql = "{% if is_incremental() %}" + ref_sql + "{% else %}" + empty + "{% endif %}"
-                    extras["self_ref"] = c.name
-                if not joins:
-                    notes.append(f"lookup '{c.name}': join columns not found in the package")
-                    rank[0] = 2
-                on = " and ".join(f"p.{self.q(a)} = r.{self.q(b)}" for a, b in joins) or "1 = 1 /* TODO join keys */"
-                if redirect and out is not None and "no match" in out.lower():
-                    # rows that found no reference row leave through the no-match output
-                    where = f"\nwhere r.{self.q(joins[0][1])} is null" if joins else "\nwhere 1 = 0 /* TODO no-match rows need the join keys */"
-                    return add(key, f"{c.name} no match", f"select\n    p.*\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}{where}", pcols)
-                sel = "".join(f",\n    r.{self.q(b)} as {self.q(a)}" for a, b in copies)
-                if no_match in ("redirect", "error_output"):
-                    # unmatched rows leave through another output, so only matched rows continue on this path
-                    if no_match == "error_output":
-                        notes.append(f"lookup '{c.name}' sent unmatched rows to its error output: they are dropped here; add a test if they matter")
-                    sql = f"select\n    p.*{sel}\nfrom {prev} as p\ninner join {ref_sql} as r\n    on {on}"
-                else:
-                    # "ignore": unmatched rows continue with NULLs (warn). "fail": every row had to match (error).
-                    if len(rt) == 1 and rt[0] in self.by_table and len(joins) == 1:
-                        rel = {"arguments": {"to": "ref('%s')" % self.by_table[rt[0]].model, "field": joins[0][1]}}
-                        if no_match == "ignore":
-                            rel["config"] = {"severity": "warn"}
-                        tests.append((joins[0][0], {"relationships": rel}))
-                    sql = f"select\n    p.*{sel}\nfrom {prev} as p\nleft join {ref_sql} as r\n    on {on}"
-                return add(key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
-            if c.kind == "split":
-                conds = []
-                for o in c.outputs:
-                    raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
-                    if raw:
-                        s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
-                        if not ok:
-                            rank[0] = 2
-                            notes.append(f"split condition '{o.name}' needs review ({'; '.join(why)}): {raw}")
-                        conds.append((o.name, s))
-                mine = dict(conds).get(out)
-                where = mine if mine else ("not (" + " or ".join(f"coalesce({s}, false)" if self.dialect not in ("tsql", "fabric") else s for _n, s in conds) + ")" if conds else "1 = 1")
-                return add(key, f"{c.name} {out or ''}", f"select *\nfrom {prev}\nwhere {where}", pcols)
-            if c.kind == "aggregate":
-                groups, aggs = [], []
-                for agg in c.aggregations:
-                    source = agg.source or agg.column
-                    if agg.function == "group by":
-                        groups.append((source, agg.column))
-                    elif agg.function in AGG:
-                        aggs.append((AGG[agg.function].format(c=self.q(source)), agg.column))
-                    else:  # a function this tool does not know: say so, do not put a sum in its place
-                        aggs.append((f"null /* TODO aggregation {agg.function} of {source} */", agg.column))
-                        notes.append(f"aggregate '{c.name}': column {agg.column} uses an aggregation this tool does not know ({agg.function})")
-                        rank[0] = 2
-                sel = [f"{self.q(s)} as {self.q(n)}" if s != n else self.q(s) for s, n in groups] + [f"{a} as {self.q(n)}" for a, n in aggs]
-                sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {prev}" + ("\ngroup by " + ", ".join(self.q(s) for s, _ in groups) if groups else "")
-                return add(key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])
-            if c.kind == "convert":
-                ex, new = [], []
-                for o in c.outputs:
-                    for name, dt, p in o.columns:
-                        m = re.search(r"Columns\[(.+?)\]\}?$", p.get("SourceInputColumnLineageID", ""))
-                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt, c.stated_type(o.name, name))}) as {self.q(name)}")
-                        new.append(name)
-                return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
-            if c.kind == "union":
-                # Union All maps each input's columns to its output columns by name; unmapped ones are NULL
-                out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
-                branches, mapped_all = [], bool(out_cols)
-                for (a, o), u in zip(df.upstream(ref), ups):
-                    mapping = {}
-                    for nm, p in c.inputs.get(df.edge_inputs.get((a, o, ref)), []):
-                        hit = re.search(r"Columns\[(.+?)\]\}?$", p.get("OutputColumnLineageID", ""))
-                        if hit:
-                            mapping[hit.group(1)] = nm
-                    if out_cols and mapping:
-                        sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
-                               else f"cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in out_cols]
-                        branches.append("select\n" + ind(",\n".join(sel)) + f"\nfrom {u}")
-                    else:
-                        mapped_all = False
-                        branches.append(f"select * from {u}")
-                return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt, _stated in out_cols] if mapped_all else pcols)
-            if c.kind == "merge_join":
-                jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
-                notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
-                rank[0] = 2  # the join condition is a TODO, so the model cannot be right as generated
-                other = ups[1] if len(ups) > 1 else prev
-                return add(key, c.name, f"select a.*, b.*\nfrom {prev} as a\n{jt} join {other} as b\n    on 1 = 1 /* TODO join keys */", None)
-            if c.kind == "scd":
-                kinds = defaultdict(list)
-                for n, p in c.in_cols:
-                    kinds[str(p.get("ColumnType", ""))].append(n)
-                extras["scd"] = {"key": kinds["1"], "type1": kinds["2"], "type2": kinds["3"], "fixed": kinds["4"]}
-                for k in kinds["1"]:
-                    tests.append((k, "unique"))
-                    tests.append((k, "not_null"))
-                notes.append(f"slowly changing dimension: history columns {kinds['3']} are tracked by snapshot {me}_snapshot; "
-                             f"this model holds current values. Decide whether consumers read the model or the snapshot")
-                names[key] = prev
-                return prev
-            # script component, oledb command, custom or unknown component
-            n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
-            notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
-            # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
-            have = {x.lower() for x in pcols or []}
-            added = list(dict.fromkeys((nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
-            extra = "".join(f",\n    cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in added)
-            if added:
-                notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt, _stated in added)}: emitted as nulls")
-            return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
-                       (pcols + [nm for nm, _dt, _stated in added]) if pcols else None)
-
-        last = build(end_ref, end_out)
-        return ctes, last, cols_of.get(last), notes, tests, rank[0], extras
+        return Flow(self, pkg, task, me).result(end_ref, end_out)
 
     # ------------------------------------------------------------ models
     def run(self):
         for w in self.result["writers"]:
             pkg = self.pk[w.package]
             task = w.task_obj or next(t for t in pkg.tasks if t.name == w.task)
-            m = {"name": w.model, "folder": w.folder, "package": w.package, "task": w.task, "table": w.table,
-                 "config": {"materialized": "table"}, "tests": [], "notes": [], "extras": {}}
+            m = Model(w.model, w.folder, w.package, w.task, w.table)
             if w.kind == "dataflow":
                 up = task.dataflow.upstream(w.comp_ref)
                 a, o = up[0] if up else (None, None)
@@ -397,28 +482,28 @@ class Generator:
                     last, cols, tests, rank, extras = "todo_no_input", [e for e, _dt in expected] or None, [], 2, {}
                 else:
                     ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
-                m.update(ctes=ctes, last=last, cols=cols, notes=notes, tests=tests, rank=rank, extras=extras)
+                m.ctes, m.last, m.cols, m.notes, m.tests, m.rank, m.extras = ctes, last, cols, notes, tests, rank, extras
                 if w.table.startswith("files.export."):
-                    m["rank"] = max(m["rank"], 1)
-                    m["notes"].append(f"SSIS wrote these rows to the file or blob destination '{task.dataflow.components[w.comp_ref].name}': "
+                    m.rank = max(m.rank, 1)
+                    m.notes.append(f"SSIS wrote these rows to the file or blob destination '{task.dataflow.components[w.comp_ref].name}': "
                                       "schedule the export from this model outside dbt")
                 if "self_ref" in extras:
-                    m["config"] = {"materialized": "incremental"}
-                    m["rank"] = 2
-                    m["notes"].append(f"lookup '{extras['self_ref']}' reads this model's own table (insert only new rows): generated as an append-only "
+                    m.config = {"materialized": "incremental"}
+                    m.rank = 2
+                    m.notes.append(f"lookup '{extras['self_ref']}' reads this model's own table (insert only new rows): generated as an append-only "
                                       "incremental model; choose a unique_key and confirm the load semantics")
                 dest = task.dataflow.components[w.comp_ref]
                 if dest.col_map and a is not None:
                     # the model exposes the old table's column names, in the destination's mapping order
                     to_table = {p: e for p, e, _dt in dest.col_map}
-                    m["final_cols"] = [(p, e) for p, e, _dt in dest.col_map]
-                    m["col_types"] = {e: dt for _p, e, dt in dest.col_map}
-                    m["cols"] = [e for _p, e, _dt in dest.col_map]
-                    m["tests"] = [(to_table.get(col, col), t) for col, t in tests if col in to_table or not dest.col_map]
+                    m.final_cols = [(p, e) for p, e, _dt in dest.col_map]
+                    m.col_types = {e: dt for _p, e, dt in dest.col_map}
+                    m.cols = [e for _p, e, _dt in dest.col_map]
+                    m.tests = [(to_table.get(col, col), t) for col, t in tests if col in to_table or not dest.col_map]
                     if "scd" in extras:
                         extras["scd"] = {k: [to_table.get(c, c) for c in v] for k, v in extras["scd"].items()}
                 if "scd" in extras and extras["scd"]["key"]:
-                    m["key"] = extras["scd"]["key"]
+                    m.key = extras["scd"]["key"]
                     self.snapshots.append((w.model, extras["scd"]))
             else:
                 cat = catalog_of(pkg.connections.get(task.connection))
@@ -449,28 +534,28 @@ class Generator:
         """Several tasks loading one table became several models: say so, a person must combine them."""
         by_table = defaultdict(list)
         for m in self.models:
-            by_table[m["table"]].append(m)
+            by_table[m.table].append(m)
         for table, ms in by_table.items():
             if len(ms) > 1:
-                names = ", ".join(x["name"] for x in ms)
+                names = ", ".join(x.name for x in ms)
                 for m in ms:
-                    m["notes"].append(f"{table} is loaded by {len(ms)} tasks, which became models {names}: combine them into one model")
-                    m["rank"] = max(m["rank"], 1)
+                    m.notes.append(f"{table} is loaded by {len(ms)} tasks, which became models {names}: combine them into one model")
+                    m.rank = max(m.rank, 1)
 
     def _flag_unclassified_leaves(self):
         """A table that nothing else reads and that is not named as a dimension or fact may be a mart: a person decides."""
-        body = "\n".join(sql for m in self.models for _n, sql in m["ctes"])
+        body = "\n".join(sql for m in self.models for _n, sql in m.ctes)
         for m in self.models:
-            if m["folder"] == "intermediate" and "{{ ref('%s') }}" % m["name"] not in body:
-                m["notes"].append("no other model reads this one and its table is not named as a dimension or fact: "
+            if m.folder == "intermediate" and "{{ ref('%s') }}" % m.name not in body:
+                m.notes.append("no other model reads this one and its table is not named as a dimension or fact: "
                                   "if it is consumed directly, rename it dim_* or fct_* and move it to marts")
 
     def _break_cycles(self):
         """dbt cannot build models that depend on each other. SSIS can: a package may read a table,
         stage changes and write the same table back. Inside such a cycle each model reads the other
         tables as they were before the load (a source), and is marked for manual work."""
-        refs = {m["name"]: set(re.findall(r"\{\{ ref\('([^']+)'\) \}\}", "\n".join(sql for _n, sql in m["ctes"]))) for m in self.models}
-        by_name = {m["name"]: m for m in self.models}
+        refs = {m.name: set(re.findall(r"\{\{ ref\('([^']+)'\) \}\}", "\n".join(sql for _n, sql in m.ctes))) for m in self.models}
+        by_name = {m.name: m for m in self.models}
 
         def reaches(start, goal, seen):
             for nxt in refs.get(start, ()):
@@ -482,21 +567,21 @@ class Generator:
         for name in sorted(in_cycle):
             m, cut = by_name[name], []
             for other in sorted(refs[name] & in_cycle):
-                cat, schema, table = sqlx.TableId.parse(by_name[other]["table"])
+                cat, schema, table = sqlx.TableId.parse(by_name[other].table)
                 jinja = "{{ ref('%s') }}" % self.staging_model(f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat, schema, table)
-                m["ctes"] = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m["ctes"]]
+                m.ctes = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m.ctes]
                 cut.append(other)
             if cut:
-                m["rank"] = 2
-                m["notes"].append(f"circular dependency with {', '.join(cut)} in the SSIS load: this model reads those tables as they were "
+                m.rank = 2
+                m.notes.append(f"circular dependency with {', '.join(cut)} in the SSIS load: this model reads those tables as they were "
                                   "before the load (as sources); decide the real order or merge the models")
 
     def _flag_self_reads(self):
         for m in self.models:
-            body = "\n".join(sql for _n, sql in m["ctes"])
-            if "{{ this }}" in body and "is_incremental()" not in body and m["config"].get("materialized") != "incremental":
-                m["rank"] = 2
-                m["notes"].append("reads its own table outside an incremental model: the build fails until the table exists; make the model incremental")
+            body = "\n".join(sql for _n, sql in m.ctes)
+            if "{{ this }}" in body and "is_incremental()" not in body and m.config.get("materialized") != "incremental":
+                m.rank = 2
+                m.notes.append("reads its own table outside an incremental model: the build fails until the table exists; make the model incremental")
 
     def _sql_model(self, m, w, cat):
         s = w.stmt
@@ -510,7 +595,7 @@ class Generator:
                     if isinstance(side, exp.Column) and side.table == tgt_alias:
                         key.append(side.name)
             key = list(dict.fromkeys(key))
-            m["config"] = {"materialized": "incremental", "unique_key": key or None}
+            m.config = {"materialized": "incremental", "unique_key": key or None}
             notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
         elif w.kind == "select_into":
             sel = s.copy()
@@ -538,7 +623,7 @@ class Generator:
                         keep.append(p)
                 if key:
                     first.set("where", exp.Where(this=exp.and_(*keep)) if keep else None)
-                    m["config"] = {"materialized": "incremental", "unique_key": key}
+                    m.config = {"materialized": "incremental", "unique_key": key}
                     notes.append(f"'insert only new keys' (NOT EXISTS against the target) became an incremental model keyed on {', '.join(key)}; "
                                  "note that dbt will also update existing keys unless merge_update_columns is restricted")
             if not key:
@@ -549,57 +634,56 @@ class Generator:
         col_types = reconcile.infer_select_classes(sel, cat, self.known_classes())
         of_target = self.known_classes().get(w.table.lower(), {})
         col_types.update({c: of_target[c.lower()] for c in (sqlx.select_columns(tree) or []) if c.lower() in of_target})
-        if col_types:
-            m["col_types"] = col_types
+        m.col_types = col_types
         if len(key) == 1:
-            m["tests"] += [(key[0], "unique"), (key[0], "not_null")]
-        m.update(ctes=[("final", sql)], last="final", cols=sqlx.select_columns(tree), notes=notes, rank=1, key=key)
+            m.tests += [(key[0], "unique"), (key[0], "not_null")]
+        m.ctes, m.last, m.cols, m.notes, m.rank, m.key = [("final", sql)], "final", sqlx.select_columns(tree), notes, 1, key
 
     def _fill_gaps(self):
         """Columns that other models read from this model but its flow never produces
         (typically identity keys and SCD flags created by the old table DDL)."""
         for m in self.models:
-            m["gap_cols"] = []
-            need, have = self.required.get(m["name"], set()), m.get("cols")
+            m.gap_cols = []
+            need, have = self.required.get(m.name, set()), m.cols
             if not need or have is None:
                 continue
             missing = sorted(c for c in need if c.lower() not in {h.lower() for h in have})
-            key = m.get("key") or []
+            key = m.key
             for c in missing:
                 if re.search(r"(key|_sk|_id)$", c, flags=re.I) and key:
                     cast = " || '|' || ".join(f"cast({k} as varchar)" for k in key)
                     expr = sqlglot.transpile(f"md5({cast})", read="postgres", write=self.dialect)[0]
-                    m["gap_cols"].append(f"{expr} as {c}")
-                    m["notes"].append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
-                elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m["extras"]:
-                    m["gap_cols"].append(f"1 as {c}")
-                    m["notes"].append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
+                    m.gap_cols.append(f"{expr} as {c}")
+                    m.notes.append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
+                elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m.extras:
+                    m.gap_cols.append(f"1 as {c}")
+                    m.notes.append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
                 else:
-                    m["notes"].append(f"column {c} is read by other models but not produced here: add it by hand")
-                    m["rank"] = 2
-                m["rank"] = max(m["rank"], 1)
+                    m.notes.append(f"column {c} is read by other models but not produced here: add it by hand")
+                    m.rank = 2
+                m.rank = max(m.rank, 1)
 
     # ------------------------------------------------------------ writing
     def render_model(self, m):
         """The text of one model file."""
-        cfg = ", ".join(f"{k}={v!r}" for k, v in m["config"].items() if v)
-        head = [f"-- Generated by etl-modernizer from SSIS package {m['package']}, task \"{m['task']}\".",
-                f"-- Replaces the load of {m['table']}.", f"-- Status: {STATUS[m['rank']]}"]
-        head += [f"-- TODO {n}" for n in m["notes"]]
-        body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m["ctes"])
-        if m.get("final_cols"):
-            sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m["final_cols"]]
-            final = "select\n" + ind(",\n".join(sel + m["gap_cols"]))
+        cfg = ", ".join(f"{k}={v!r}" for k, v in m.config.items() if v)
+        head = [f"-- Generated by etl-modernizer from SSIS package {m.package}, task \"{m.task}\".",
+                f"-- Replaces the load of {m.table}.", f"-- Status: {STATUS[m.rank]}"]
+        head += [f"-- TODO {n}" for n in m.notes]
+        body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m.ctes)
+        if m.final_cols:
+            sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m.final_cols]
+            final = "select\n" + ind(",\n".join(sel + m.gap_cols))
         else:
-            final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
-        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n"
+            final = "select *" if not m.gap_cols else "select\n    *,\n" + ind(",\n".join(m.gap_cols))
+        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m.last}\n"
 
     def render_notes(self):
         """The text of MIGRATION_NOTES.md."""
         lines = ["# Migration notes", "", f"Target dialect: `{self.dialect}`. Every model is a draft: read the status and TODOs before trusting it.", ""]
-        for m in sorted(self.models, key=lambda x: -x["rank"]):
-            lines += [f"## {m['name']} ({STATUS[m['rank']]})", "", f"From `{m['package']}` / `{m['task']}`, replaces `{m['table']}`.", ""]
-            lines += [f"- {n}" for n in m["notes"]] or ["- no open points"]
+        for m in sorted(self.models, key=lambda x: -x.rank):
+            lines += [f"## {m.name} ({STATUS[m.rank]})", "", f"From `{m.package}` / `{m.task}`, replaces `{m.table}`.", ""]
+            lines += [f"- {n}" for n in m.notes] or ["- no open points"]
             lines.append("")
         if self.vars:
             lines += ["## dbt vars to set", "", "SSIS parameters became these vars. Each defaults to null until it is set (`--vars` or `dbt_project.yml`).", ""]
@@ -641,15 +725,15 @@ class Generator:
                 f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
             by_folder[f"staging/{sname}"].append({"name": name, "description": f"Staging model of source table {where}: one row per source row, no logic."})
         for m in self.models:
-            files[f"models/{m['folder']}/{m['name']}.sql"] = self.render_model(m)
+            files[f"models/{m.folder}/{m.name}.sql"] = self.render_model(m)
             cols = defaultdict(list)
-            for col, t in m["tests"]:
+            for col, t in m.tests:
                 if t not in cols[col]:
                     cols[col].append(t)
-            entry = {"name": m["name"], "description": f"Draft converted from SSIS package {m['package']}, task '{m['task']}'. Conversion status: {STATUS[m['rank']]}."}
+            entry = {"name": m.name, "description": f"Draft converted from SSIS package {m.package}, task '{m.task}'. Conversion status: {STATUS[m.rank]}."}
             if cols:
                 entry["columns"] = [{"name": c, "data_tests": ts} for c, ts in cols.items()]
-            by_folder[m["folder"]].append(entry)
+            by_folder[m.folder].append(entry)
         for folder, entries in by_folder.items():
             files[f"models/{folder}/_models.yml"] = yaml_dump({"version": 2, "models": entries})
         for model, scd in self.snapshots:

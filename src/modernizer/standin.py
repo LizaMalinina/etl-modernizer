@@ -70,18 +70,18 @@ def source_columns(packages):
                 cat = catalog_of(pkg.connections.get(c.connection))
                 out = {n: dt for o in c.outputs for n, dt, _p in o.columns}
                 if c.kind in ("source", "file_source"):
-                    if c.props.get("SqlCommand") and c.kind == "source":
-                        _from_query(cols, cat, c.props["SqlCommand"], out)
+                    if c.query and c.kind == "source":
+                        _from_query(cols, cat, c.query, out)
                     else:
                         for tid in comp_tables(pkg, c):
                             for n, dt in out.items():
                                 _add(cols, tid, n, dt)
                 elif c.kind == "lookup":
                     # reference columns take the type of the column they are joined or copied to
-                    ref = {p["JoinToReferenceColumn"]: c.in_types.get(n, "") for n, p in c.in_cols if p.get("JoinToReferenceColumn")}
-                    ref.update({p.get("CopyFromReferenceColumn", n): dt for o in c.outputs for n, dt, p in o.columns})
-                    if c.props.get("SqlCommand"):
-                        _from_query(cols, cat, c.props["SqlCommand"], ref)
+                    ref = {reference: c.in_types.get(name, "") for name, reference in c.lookup.joins}
+                    ref.update({reference: out.get(name, "") for name, reference in c.lookup.copies})
+                    if c.query:
+                        _from_query(cols, cat, c.query, ref)
                     else:
                         for tid in comp_tables(pkg, c):
                             for n, dt in ref.items():

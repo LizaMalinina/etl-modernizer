@@ -35,12 +35,11 @@ def expressions(pkg):
         if not t.dataflow:
             continue
         for c in t.dataflow.components.values():
+            for output, condition in c.conditions:
+                yield f"{pkg.name}/{t.name}/{c.name}/{output}", condition
             for o in c.outputs:
-                raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
-                if raw:
-                    yield f"{pkg.name}/{t.name}/{c.name}/{o.name}", raw
-                for name, _dt, p in o.columns:
-                    raw = p.get("FriendlyExpression") or p.get("Expression")
+                for name, _dt, _p in o.columns:
+                    raw = c.facts(o.name, name).text
                     if raw:
                         yield f"{pkg.name}/{t.name}/{c.name}/{name}", raw
 
@@ -94,15 +93,15 @@ def main():
             with_unknown.append(rel)
         models += len(gen.models)
         for m in gen.models:
-            if m["rank"] == 0 and any("could not parse SQL" in n for n in m["notes"]):
-                auto_unparsed.append(f"{rel}: {m['name']}")
+            if m.rank == 0 and any("could not parse SQL" in n for n in m.notes):
+                auto_unparsed.append(f"{rel}: {m.name}")
         for t in pkg.tasks:
             if t.kind == "other":
                 unknown_task[t.exec_type] += 1
             if t.dataflow:
                 for c in t.dataflow.components.values():
                     if c.kind == "unknown":
-                        unknown_comp[c.class_id or c.props.get("UserComponentTypeName", "?")] += 1
+                        unknown_comp[c.class_id or c.user_type or "?"] += 1
         for i in result["items"]:
             modes[i["mode"]] += 1
         for where, raw in expressions(pkg):

@@ -73,10 +73,10 @@ def test_wide_world_importers_daily_etl():
     kinds = {i["kind"] for i in r["items"]}
     assert {"source_proc", "expression_task", "sql_exec_proc"} <= kinds
     g = Generator([pkg], r, "duckdb").run()
-    city = next(m for m in g.models if m["name"] == "int_city_staging")
-    assert city["rank"] == 2  # stored procedure source: manual, never AUTO
-    assert any("stored procedure" in n for n in city["notes"])
-    body = city["ctes"][0][1]
+    city = next(m for m in g.models if m.name == "int_city_staging")
+    assert city.rank == 2  # stored procedure source: manual, never AUTO
+    assert any("stored procedure" in n for n in city.notes)
+    body = city.ctes[0][1]
     assert '"WWI City ID"' in body and "where 1 = 0" in body  # typed placeholder, names with spaces quoted
 
 
@@ -109,8 +109,8 @@ def test_cache_lookup_and_cache_transform_are_flagged():
     kinds = [i["kind"] for i in r["items"]]
     assert "cache_transform" in kinds and "lookup_cache" in kinds
     g = Generator([pkg], r, "duckdb").run()
-    assert g.models and all(m["rank"] == 2 for m in g.models if any("cache connection" in n for n in m["notes"]))
-    assert any("cache connection" in n for m in g.models for n in m["notes"])
+    assert g.models and all(m.rank == 2 for m in g.models if any("cache connection" in n for n in m.notes))
+    assert any("cache connection" in n for m in g.models for n in m.notes)
 
 
 def test_lookup_query_set_by_expression_is_manual():
@@ -118,7 +118,7 @@ def test_lookup_query_set_by_expression_is_manual():
     assert any("[SqlCommand]" in k for t in pkg.tasks for k in t.prop_expressions)
     assert any(i["kind"] == "source_dynamic" for i in r["items"])
     g = Generator([pkg], r, "duckdb").run()
-    assert any(m["rank"] == 2 and any("set by an expression at run time" in n for n in m["notes"]) for m in g.models)
+    assert any(m.rank == 2 and any("set by an expression at run time" in n for n in m.notes) for m in g.models)
 
 
 def test_replace_column_derived_expression_is_not_lost():
@@ -127,7 +127,7 @@ def test_replace_column_derived_expression_is_not_lost():
     assert replaced
     assert any("replaces column(s) in place" in i["note"] for i in r["items"])
     g = Generator([pkg], r, "duckdb").run()
-    text = "\n".join(sql for m in g.models for _n, sql in m["ctes"])
+    text = "\n".join(sql for m in g.models for _n, sql in m.ctes)
     assert all(f" as {name}" in text or f"{name}__replaced" in text for name in replaced)
 
 
@@ -162,8 +162,8 @@ def test_an_export_is_a_model_and_not_a_reject_test():
     assert any(i["kind"] == "file_export" for i in r["items"]) and not any(i["kind"] == "file_destination" for i in r["items"])
     g = Generator([pkg], r, "duckdb").run()
     assert not g.tests
-    export = [m for m in g.models if m["table"].startswith("files.export.")]
-    assert len(export) == 1 and export[0]["rank"] >= 1 and any("schedule the export" in n for n in export[0]["notes"])
+    export = [m for m in g.models if m.table.startswith("files.export.")]
+    assert len(export) == 1 and export[0].rank >= 1 and any("schedule the export" in n for n in export[0].notes)
 
 
 def test_unreadable_files_are_scored_not_skipped(tmp_path):

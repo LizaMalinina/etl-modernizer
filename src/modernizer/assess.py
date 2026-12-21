@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from . import procs, sqlx
 from .dtsx import Package
@@ -113,23 +114,20 @@ def catalog_of(conn):
 def comp_tables(pkg, comp):
     """Tables a component reads (sources, lookups) as catalog.schema.table ids."""
     cat = catalog_of(pkg.connections.get(comp.connection))
-    p = comp.props
     if comp.kind == "file_source":
         return [f"files.landing.{sqlx.snake(comp.connection or comp.name)}"]
-    if comp.kind == "lookup" and str(p.get("ConnectionType", "0")) == "1":
+    if comp.reads_cache:
         return []  # reads a cache connection, not a table
-    if p.get("SqlCommand") and comp.kind in ("source", "lookup"):
-        return [sqlx.table_id(cat, t) for t in sqlx.source_tables(p["SqlCommand"])]
-    raw = p.get("OpenRowset") or p.get("TableOrViewName")
-    if raw and comp.kind in ("source", "lookup"):
-        return [sqlx.table_id(cat, sqlx.written_name(raw))]
+    if comp.query and comp.kind in ("source", "lookup"):
+        return [sqlx.table_id(cat, t) for t in sqlx.source_tables(comp.query)]
+    if comp.table_name and comp.kind in ("source", "lookup"):
+        return [sqlx.table_id(cat, sqlx.written_name(comp.table_name))]
     return []
 
 
 def dest_table(pkg, comp):
     cat = catalog_of(pkg.connections.get(comp.connection))
-    raw = comp.props.get("OpenRowset") or comp.props.get("TableOrViewName") or comp.props.get("BulkInsertTableName")
-    return sqlx.table_id(cat, sqlx.written_name(raw)) if raw else None
+    return sqlx.table_id(cat, sqlx.written_name(comp.table_name)) if comp.table_name else None
 
 
 # whole words only: "Write badges" and "ErrorLog extract" are exports, "Rejects" and "Error rows" are not
@@ -160,7 +158,18 @@ def upstream_components(df, ref, seen=None):
     return seen
 
 
-def _item(pkg, task, name, key, extra=""):
+class Item(TypedDict):
+    """One scored thing in a package: a task or a data flow component. Written to assessment.json as it is."""
+    package: str
+    task: str
+    item: str  # name of the task or component
+    kind: str  # a key of WEIGHTS
+    mode: str  # auto | review | manual | ingest | orchestration | dropped
+    points: float  # complexity points
+    note: str  # why it has that mode, and what was found in it
+
+
+def _item(pkg, task, name, key, extra="") -> Item:
     pts, mode, note = WEIGHTS[key]
     return {"package": pkg, "task": task, "item": name, "kind": key, "mode": mode, "points": pts,
             "note": "; ".join(x for x in (note, extra) if x)}
@@ -169,12 +178,12 @@ def _item(pkg, task, name, key, extra=""):
 def component_key(c):
     """Scoring key of a data flow component. Shared with the generator so both agree."""
     if c.kind == "source":
-        if c.dynamic and not (c.props.get("SqlCommand") or c.props.get("OpenRowset")):
+        if c.dynamic and not (c.query or c.table_name):
             return "source_dynamic"
-        if c.props.get("SqlCommand"):
-            return {"proc": "source_proc", "unparsed": "source_unparsed"}.get(sqlx.source_kind(c.props["SqlCommand"]), "source_query")
+        if c.query:
+            return {"proc": "source_proc", "unparsed": "source_unparsed"}.get(sqlx.source_kind(c.query), "source_query")
         return "source_table"
-    if c.kind == "lookup" and str(c.props.get("ConnectionType", "0")) == "1":
+    if c.reads_cache:
         return "lookup_cache"
     return c.kind if c.kind in WEIGHTS else "unknown"
 
@@ -248,21 +257,20 @@ def assess(packages: list[Package], effort=None, procedures=None):
                         key = "file_export"
                     extra = [f"runs in the {t.event} event handler"] if t.event else []
                     if c.kind == "script_component":
-                        n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
-                        if n:
-                            extra.append(f"{n} lines of code")
+                        if c.script_lines:
+                            extra.append(f"{c.script_lines} lines of code")
                     if c.kind in ("unknown", "custom_component"):
                         extra.append(c.user_type or c.class_id)
                     if c.dynamic:
                         extra.append(c.dynamic)
-                    replaced = [n for n, p in c.in_cols if c.kind == "derived" and (p.get("FriendlyExpression") or p.get("Expression"))]
+                    replaced = [made.column for made in c.derivations if made.replaces] if c.kind == "derived" else []
                     if replaced:
                         extra.append(f"replaces column(s) in place: {', '.join(replaced)}")
                     it = _item(pkg.name, t.name, c.name, key, "; ".join(extra))
                     if replaced:
                         it["points"] += 0.5 * len(replaced)
                     if key == "source_proc":
-                        proc_calls.append((it, c.props.get("SqlCommand", "")))
+                        proc_calls.append((it, c.query))
                     if c.kind == "derived":
                         n = sum(1 for o in c.outputs for _c in o.columns)
                         it["points"] += 0.5 * max(0, n - 1)

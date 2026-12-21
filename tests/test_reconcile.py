@@ -9,7 +9,7 @@ import sqlglot
 from modernizer import reconcile
 from modernizer.assess import assess
 from modernizer.cli import main
-from modernizer.dbtgen import Generator
+from modernizer.dbtgen import Generator, Model
 from modernizer.dtsx import parse_folder
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,11 +67,11 @@ def test_a_pair_is_written_for_every_model(tmp_path, dialect):
     rows = reconcile.write(gen, tmp_path / "dbt_project", tmp_path / "reconciliation")
     assert len(rows) == len(gen.models) > 0
     for m in gen.models:
-        old = (tmp_path / "reconciliation" / "old" / f"{m['name']}.sql").read_text(encoding="utf-8")
-        new = (tmp_path / "dbt_project" / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").read_text(encoding="utf-8")
+        old = (tmp_path / "reconciliation" / "old" / f"{m.name}.sql").read_text(encoding="utf-8")
+        new = (tmp_path / "dbt_project" / "analyses" / "reconciliation" / f"reconcile_{m.name}.sql").read_text(encoding="utf-8")
         assert "'row_count'" in old and "'row_count'" in new
-        assert "{{ ref('%s') }}" % m["name"] in new and "zzref" not in new
-        schema, table = m["table"].split(".", 2)[1:]
+        assert "{{ ref('%s') }}" % m.name in new and "zzref" not in new
+        schema, table = m.table.split(".", 2)[1:]
         assert f"[{schema}].[{table}]" in old
     assert (tmp_path / "reconciliation" / "RUNBOOK.md").read_text(encoding="utf-8").startswith("# Reconciliation runbook")
     assert (tmp_path / "reconciliation" / "models.csv").exists()
@@ -128,7 +128,7 @@ def test_column_classes_are_inferred_for_sql_models_without_guessing():
         "CAST(o.Flag AS varchar(5)) AS FlagText, 1 AS One, o.Unknown FROM stg.Orders AS o GROUP BY o.OrderID", read="tsql")
     got = reconcile.infer_select_classes(tree, "DWH", known)
     assert got == {"OrderID": "numeric", "CustomerName": "text", "OrderDate": "date", "Total": "numeric", "FlagText": "text", "One": "numeric"}
-    cols, basis = reconcile.model_columns({"cols": ["OrderID", "Shouted"], "col_types": got})
+    cols, basis = reconcile.model_columns(Model("m", "marts", "P", "t", "DWH.dw.Orders", cols=["OrderID", "Shouted"], col_types=got))
     assert cols == [("OrderID", "numeric"), ("Shouted", "")] and "1 of 2" in basis
     assert "OrderID.sum" in reconcile.old_query("DWH.dw.Orders", cols) and "Shouted.sum" not in reconcile.old_query("DWH.dw.Orders", cols)
 
@@ -163,7 +163,7 @@ def test_column_classes_are_read_from_create_table_scripts(tmp_path):
 
 def sql_model(tmp_path, sql, ddl=None):
     from modernizer.assess import assess
-    from modernizer.dbtgen import Generator
+    from modernizer.dbtgen import Generator, Model
     from modernizer.dtsx import Connection, Package, Task
     packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Load", "sql", "", sql=sql, connection="DWH")], [])]
     classes = {}
@@ -171,7 +171,7 @@ def sql_model(tmp_path, sql, ddl=None):
         (tmp_path / "ddl.sql").write_text(ddl, encoding="utf-8")
         classes = reconcile.classes_from_ddl(tmp_path / "ddl.sql")[0]
     gen = Generator(packages, assess(packages), "duckdb", classes).run()
-    return next(m for m in gen.models if m["folder"] == "marts")
+    return next(m for m in gen.models if m.folder == "marts")
 
 
 LOAD = """insert into dw.FactSales (Amount, Label, SoldOn, Qty)

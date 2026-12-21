@@ -78,10 +78,10 @@ def test_generator_all_dialects(estate, tmp_path, dialect):
 def test_gap_columns_detected(estate):
     pk, r = estate
     g = Generator(pk, r, "duckdb").run()
-    dim = next(m for m in g.models if m["name"] == "dim_customer")
-    assert any("CustomerKey" in c for c in dim["gap_cols"]) and any("IsCurrent" in c for c in dim["gap_cols"])
-    gl = next(m for m in g.models if m["name"] == "fct_gl_balance")
-    assert gl["rank"] == 2  # script component in the path forces manual status
+    dim = next(m for m in g.models if m.name == "dim_customer")
+    assert any("CustomerKey" in c for c in dim.gap_cols) and any("IsCurrent" in c for c in dim.gap_cols)
+    gl = next(m for m in g.models if m.name == "fct_gl_balance")
+    assert gl.rank == 2  # script component in the path forces manual status
 
 
 @pytest.mark.parametrize("expr,expected", [
@@ -177,4 +177,4 @@ def test_generated_project_follows_the_layering_convention(estate, tmp_path):
         else:
             assert not sources, name
             assert (layer == "marts" and name.startswith(("dim_", "fct_"))) or (layer == "intermediate" and name.startswith("int_")), name
-    assert {m["name"] for m in g.models} >= {"dim_customer", "dim_product", "fct_sales", "fct_gl_balance", "int_customer", "int_sales_daily"}
+    assert {m.name for m in g.models} >= {"dim_customer", "dim_product", "fct_sales", "fct_gl_balance", "int_customer", "int_sales_daily"}

@@ -49,7 +49,7 @@ def cmd_assess(a):
     (out / "lineage.mmd").write_text(mermaid(result["edges"]) + "\n", encoding="utf-8")
     (out / "report.html").write_text(render(result, gen, rows, a.target, a.title), encoding="utf-8")
     dump = {k: result[k] for k in ("totals", "packages", "items", "edges", "waves", "orchestrators", "hotspots", "effort")}
-    dump["models"] = [{k: m[k] for k in ("name", "folder", "package", "task", "table", "rank", "notes")} for m in gen.models]
+    dump["models"] = [{k: getattr(m, k) for k in ("name", "folder", "package", "task", "table", "rank", "notes")} for m in gen.models]
     dump["crypto"] = rows
     dump["column_lineage"] = {"summary": col, "columns": col_rows}
     (out / "assessment.json").write_text(json.dumps(dump, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
