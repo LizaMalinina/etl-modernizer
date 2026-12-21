@@ -672,28 +672,25 @@ class Generator:
 
     def _sql_model(self, m, w, cat):
         s = w.stmt
-        notes, key = [], []
+        notes, key, manual = [], [], []
         if w.kind == "merge":
-            using = s.args["using"]
-            sel = using.this if isinstance(using, exp.Subquery) else exp.select("*").from_(using)
-            tgt_alias = s.this.alias_or_name
-            for eq in s.args["on"].find_all(exp.EQ):
-                for side in (eq.left, eq.right):
-                    if isinstance(side, exp.Column) and side.table == tgt_alias:
-                        key.append(side.name)
-            key = list(dict.fromkeys(key))
+            sel, key = self._merge_select(s, notes, manual)
             m.config = {"materialized": "incremental", "unique_key": key or None}
-            notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
         elif w.kind == "select_into":
             sel = s.copy()
             sel.set("into", None)
             notes.append("SELECT ... INTO became a full-rebuild table: the original statement created the table each time it ran")
         else:
             sel = s.expression.copy()
+            if s.args.get("with_") is not None and sel.args.get("with_") is None:
+                sel.set("with_", s.args["with_"].copy())  # the CTEs written in front of the INSERT belong to its query
             tcols = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else []
             first = sel if isinstance(sel, exp.Select) else sel.find(exp.Select)
             if tcols and len(tcols) == len(first.expressions):
                 first.set("expressions", [exp.alias_(e.unalias(), c) for e, c in zip(first.expressions, tcols)])
+            elif not tcols:
+                notes.append("the INSERT names no columns and fills the table by position: the model has the query's column names; "
+                             "check them against the table")
             # insert-only-new-keys pattern: NOT EXISTS (select .. from <target> where target.k = src.k)
             where = first.args.get("where")
             tgt_name = sqlx.TableId.parse(w.table).in_catalog
@@ -703,10 +700,10 @@ class Generator:
                 for p in parts:
                     ex = p.this if isinstance(p, exp.Not) and isinstance(p.this, exp.Exists) else None
                     sub_t = ex.this.find(exp.Table) if ex is not None else None
-                    if sub_t is not None and f"{sub_t.db or 'dbo'}.{sub_t.name}" == tgt_name:
-                        alias = sub_t.alias or sub_t.name
-                        key += [c.name for eq in ex.this.find_all(exp.EQ) for c in (eq.left, eq.right) if isinstance(c, exp.Column) and c.table == alias]
-                    else:
+                    found = self._new_key_columns(ex.this, sub_t) if sub_t is not None and f"{sub_t.db or 'dbo'}.{sub_t.name}" == tgt_name else None
+                    if found:
+                        key += found
+                    else:  # not the pattern, or a narrower rule ("no current row for this key"): the condition stays
                         keep.append(p)
                 if key:
                     first.set("where", exp.Where(this=exp.and_(*keep)) if keep else None)
@@ -715,7 +712,14 @@ class Generator:
                                  "note that dbt will also update existing keys unless merge_update_columns is restricted")
             if not key:
                 notes.append("INSERT ... SELECT became a full-rebuild table; confirm the original was not appending history")
+        for table in sel.find_all(exp.Table):
+            if sqlx._is_temp(table):
+                manual.append(f"reads temporary table #{table.name}, which another statement of the task fills: fold that statement into this model")
+            elif not table.name:  # a table-valued function: its body is not in the package
+                manual.append(f"reads the result of function {' '.join(table.this.sql('tsql').split())[:60]}, which is not in the package: replace it with a model")
         sql, tree = self.conv(sel, cat, w.model, notes)
+        if self.conv_failed:
+            manual.append("the statement could not be converted: the SQL below is the original")
         # What the select says about a column, then what is known about the table it loads: the old side of
         # a reconciliation reads that table, so its own column types decide how a column is compared.
         col_types = reconcile.infer_select_classes(sel, cat, self.known_classes())
@@ -724,7 +728,84 @@ class Generator:
         m.col_types = col_types
         if len(key) == 1:
             m.tests += [(key[0], "unique"), (key[0], "not_null")]
-        m.ctes, m.last, m.cols, m.notes, m.rank, m.key = [("final", sql)], "final", sqlx.select_columns(tree), notes, 1, key
+        notes += list(dict.fromkeys(manual))
+        m.ctes, m.last, m.cols, m.notes, m.rank, m.key = [("final", sql)], "final", sqlx.select_columns(tree), notes, 2 if manual else 1, key
+
+    @staticmethod
+    def _new_key_columns(subquery, target):
+        """Columns of the target that a NOT EXISTS subquery compares with the incoming row, when that is all it does.
+
+        Returns None when the subquery has any other condition: then it is not "this key is not in
+        the table yet" but a narrower rule, which must stay in the query.
+        """
+        where = subquery.args.get("where")
+        if where is None:
+            return None
+        alias, columns = target.alias or target.name, []
+        for condition in (list(where.this.flatten()) if isinstance(where.this, exp.And) else [where.this]):
+            sides = (condition.left, condition.right) if isinstance(condition, exp.EQ) else ()
+            if len(sides) != 2 or not all(isinstance(side, exp.Column) for side in sides):
+                return None
+            mine = [side for side in sides if side.table == alias]
+            if len(mine) != 1:
+                return None
+            columns.append(mine[0].name)
+        return columns
+
+    def _merge_select(self, s, notes, manual):
+        """(select for the model, key columns) of a MERGE.
+
+        The model is built from the INSERT branch: its expressions over the USING source, named as
+        the target columns. Whatever else the statement does (an UPDATE that sets other values, a
+        condition on a branch, a DELETE of rows missing from the source) is listed, and makes the
+        model manual work when it changes which rows or values the table ends up with.
+        """
+        using = s.args["using"]
+        target, source = s.this.alias_or_name, using.alias_or_name
+        key = list(dict.fromkeys(side.name for eq in s.args["on"].find_all(exp.EQ) for side in (eq.left, eq.right)
+                                 if isinstance(side, exp.Column) and side.table == target))
+        whens = list(s.args["whens"].expressions) if s.args.get("whens") is not None else []
+        insert = next((w.args["then"] for w in whens if isinstance(w.args.get("then"), exp.Insert) and not w.args.get("matched")), None)
+        columns = [c.name for c in insert.this.expressions] if insert is not None and insert.this is not None else []
+        values = list(insert.expression.expressions) if insert is not None and insert.expression is not None else []
+        if columns and len(columns) == len(values):
+            inner = using.this if isinstance(using, exp.Subquery) and isinstance(using.this, exp.Select) else None
+            made = {e.alias_or_name.lower(): e for e in inner.expressions} if inner is not None and not any(e.is_star for e in inner.expressions) else {}
+            if made and all(isinstance(value, exp.Column) and value.table == source and value.name.lower() in made for value in values):
+                # every inserted value is a column of the USING query as it is: the model is that query under the target's names
+                sel = inner.copy()
+                sel.set("expressions", [exp.alias_(made[value.name.lower()].unalias().copy(), column) for value, column in zip(values, columns)])
+            else:
+                source_table = using.copy()
+                if not source_table.alias:
+                    source_table.set("alias", exp.TableAlias(this=exp.to_identifier(source)))
+                sel = exp.select(*[exp.alias_(value.copy(), column) for value, column in zip(values, columns)]).from_(source_table)
+            inserted = {column.lower(): value.sql("tsql") for column, value in zip(columns, values)}
+        else:
+            sel = using.this.copy() if isinstance(using, exp.Subquery) else exp.select("*").from_(using.copy())
+            inserted = None
+            manual.append("the MERGE has no INSERT branch with a column list: the model is its USING query as written; write the select by hand")
+        notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
+        for when in whens:
+            then, condition = when.args.get("then"), when.args.get("condition")
+            if isinstance(then, exp.Update):
+                different = [eq.this.name for eq in then.expressions if isinstance(eq, exp.EQ)
+                             and inserted is not None and inserted.get(eq.this.name.lower()) != eq.expression.sql("tsql")]
+                updated = {eq.this.name.lower() for eq in then.expressions if isinstance(eq, exp.EQ)} | {k.lower() for k in key}
+                never = [column for column in columns if inserted is not None and column.lower() not in updated]
+                if different:
+                    manual.append(f"the UPDATE branch sets {', '.join(different)} to something else than the INSERT branch does: the model uses the INSERT values")
+                if never:
+                    notes.append(f"the UPDATE branch leaves {', '.join(never)} as first inserted; the model overwrites them on every run unless merge_update_columns is set")
+            elif not isinstance(then, exp.Insert):  # DELETE
+                manual.append("the MERGE deletes rows" + (" that are missing from the source" if when.args.get("source") else "")
+                              + ": an incremental model does not delete; decide how removed rows leave the table")
+            if condition is not None:
+                manual.append(f"a branch only applies when {' '.join(condition.sql('tsql').split())[:80]}: the model applies it to every row")
+        missing = [k for k in key if inserted is not None and k.lower() not in inserted]
+        if missing:
+            manual.append(f"the join key {', '.join(missing)} is not among the inserted columns, so the model has no such column: choose the unique_key by hand")
+        return sel, key
 
     def _fill_gaps(self):
         """Columns that other models read from this model but its flow never produces

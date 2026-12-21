@@ -56,10 +56,12 @@ class Trace:
     hints: list = field(default_factory=list)  # why something is only possible
     notes: list = field(default_factory=list)  # why something is unknown
     values: list = field(default_factory=list)  # (text, is a literal): expressions that read no column
+    computed: bool = False  # somewhere on the way the value is the result of an expression, not a column taken as it is
 
     def add(self, other):
         self.sources |= other.sources
         self.possible |= other.possible
+        self.computed = self.computed or other.computed
         for name in ("via", "hints", "notes", "values"):
             mine = getattr(self, name)
             mine += [x for x in getattr(other, name) if x not in mine]
@@ -68,7 +70,7 @@ class Trace:
     def demoted(self, hint):
         """The same columns, but only as candidates: something in between may not use all of them."""
         return Trace(possible=self.sources | self.possible, via=list(self.via), hints=[hint] + [h for h in self.hints if h != hint],
-                     notes=list(self.notes))
+                     notes=list(self.notes), computed=self.computed)
 
 
 def _unescape(text):
@@ -181,6 +183,11 @@ def tree_column_trace(tree, column, catalog, what):
         unqualified(column)
         return out
     leaves = [step for step in root.walk() if not step.downstream]
+    for step in root.walk():
+        # A CTE or subquery on the way can compute the value (a sum, a cast) although the outer query only passes it on.
+        made = step.expression.unalias() if isinstance(step.expression, exp.Alias) else step.expression
+        if step.downstream and step is not root and not isinstance(made, exp.Column):
+            out.computed = True
     if direct is None and any(isinstance(step.source, exp.Placeholder) for step in leaves):
         # an unqualified column in a query with derived tables: the parser cannot place it, so nothing here is certain
         return Trace(notes=[f"{what}: column {column} is not qualified with a table and the query reads derived tables"])
@@ -422,7 +429,7 @@ def _row(package, task, target, column, found, plain=True, component="", remark=
         kind = "constant" if all(literal for _text, literal in found.values) else "generated"
     elif not real:
         kind = "procedure"  # ends at the result of a stored procedure or function, which the package does not open
-    elif found.via or len(found.sources) > 1 or not plain:
+    elif found.via or len(found.sources) > 1 or not plain or found.computed:
         kind = "derived"
     else:
         kind = "copied" if real[0].rsplit(".", 1)[-1].lower() == column.lower() else "renamed"
@@ -461,8 +468,19 @@ def _select_rows(pkg, task, cat, table, select, names, what):
 
 def _insert_select_rows(pkg, task, cat, table, ast):
     select = _with_ctes(ast.expression, ast)
-    names = [c.name for c in ast.this.expressions] if isinstance(ast.this, exp.Schema) else (sqlx.select_columns(select) or [])
-    return _select_rows(pkg, task, cat, table, select, names, "INSERT ... SELECT")
+    if isinstance(ast.this, exp.Schema):
+        return _select_rows(pkg, task, cat, table, select, [c.name for c in ast.this.expressions], "INSERT ... SELECT")
+    # Without a column list the insert fills the table by position. The names in the select are the
+    # query's, not the table's, and the table's column names are not in the package.
+    first = select if isinstance(select, exp.Select) else select.find(exp.Select)
+    called = [e.alias_or_name for e in first.expressions] if first is not None else []
+    rows = _select_rows(pkg, task, cat, table, select, [f"(column {i + 1})" for i in range(len(called))], "INSERT ... SELECT")
+    for row, name in zip(rows, called):
+        said = "the INSERT names no columns and fills the table by position" + (f"; the query calls this value {name}" if name else "")
+        row["note"] = "; ".join(x for x in (row["note"], said) if x)
+        if row["kind"] == "renamed":  # whether the name changes cannot be said: the value is taken as it is
+            row["kind"] = "copied"
+    return rows
 
 
 def _select_into_rows(pkg, task, cat, table, ast):

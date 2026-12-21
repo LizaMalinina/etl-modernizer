@@ -148,7 +148,8 @@ def classify(sql):
             out.append(("delete", _tname(s.find(exp.Table)), [], s, s.sql("tsql")))
         elif isinstance(s, exp.Insert) and isinstance(s.expression, (exp.Select, exp.Union)):
             tgt = _tname(s.find(exp.Table))
-            src = [_tname(t) for t in s.expression.find_all(exp.Table) if t.name not in cte_names]
+            read = [s.expression] + ([s.args["with_"]] if s.args.get("with_") is not None else [])  # the select and the CTEs in front of the INSERT
+            src = [_tname(t) for part in read for t in part.find_all(exp.Table) if t.name and t.name not in cte_names and not _is_temp(t)]
             out.append(("insert_select", tgt, sorted(set(src) - {tgt}) or src, s, s.sql("tsql")))
         elif isinstance(s, exp.Merge):
             tgt = _tname(s.this.find(exp.Table) if not isinstance(s.this, exp.Table) else s.this)
