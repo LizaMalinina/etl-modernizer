@@ -11,7 +11,6 @@ import yaml
 from sqlglot import exp
 
 from . import reconcile, sqlx, ssisexpr, standin
-from .dtsx import lookup_no_match
 from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
 
 AGG = {"count": "count({c})", "count all": "count(*)", "count distinct": "count(distinct {c})", "sum": "sum({c})", "avg": "avg({c})",
@@ -95,9 +94,8 @@ class Generator:
                 for t in pkg.tasks:
                     for c in (t.dataflow.components.values() if t.dataflow else []):
                         if c.kind == "destination" and c.col_map:
-                            raw = c.props.get("OpenRowset") or c.props.get("TableOrViewName")
-                            if raw:
-                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(raw)).lower()
+                            if c.table_name:
+                                tid = sqlx.table_id(catalog_of(pkg.connections.get(c.connection)), sqlx.written_name(c.table_name)).lower()
                                 known.setdefault(tid, {}).update({e.lower(): reconcile.type_class(dt) for _p, e, dt in c.col_map if reconcile.type_class(dt) != "other"})
             # A DDL script that names no catalog describes the table of that schema and name in every catalog
             # the estate uses; one that names it describes that table only.
@@ -167,7 +165,8 @@ class Generator:
 
         def build(ref, out=None):
             c = df.components[ref]
-            no_match = lookup_no_match(c) if c.kind == "lookup" else ""
+            lookup = c.lookup if c.kind == "lookup" else None
+            no_match = lookup.no_match if lookup else ""
             redirect = no_match == "redirect"
             key = (ref, out if c.kind == "split" or redirect else None)
             if key in names:
@@ -188,12 +187,12 @@ class Generator:
             if c.kind == "source":
                 out_cols = [(x[0], x[1]) for o in c.outputs for x in o.columns]
                 if wkey in SOURCE_PROBLEMS:
-                    raw = " ".join((c.props.get("SqlCommand") or "").split())[:200]
+                    raw = " ".join(c.query.split())[:200]
                     notes.append(f"source '{c.name}' {SOURCE_PROBLEMS[wkey]}: replace the placeholder with a model or source that returns its columns")
                     sql = self.placeholder(out_cols, f"source '{c.name}' {SOURCE_PROBLEMS[wkey]}" + (f"; original: {raw}" if raw else ""))
                     return add(key, c.name, sql, [n for n, _dt in out_cols] or None)
-                if c.props.get("SqlCommand"):
-                    sql, tree = self.conv(c.props["SqlCommand"], cat, me, notes)
+                if c.query:
+                    sql, tree = self.conv(c.query, cat, me, notes)
                     if self.conv_failed:
                         rank[0] = 2
                     cols = sqlx.select_columns(tree) if not isinstance(tree, str) else None
@@ -225,14 +224,12 @@ class Generator:
                         rank[0] = 2
                     return s
 
-                for o in c.outputs:
-                    for name, _dt, p in o.columns:
-                        exprs.append(f"{tr(name, p.get('FriendlyExpression') or p.get('Expression') or 'null')} as {self.q(name)}")
-                        new.append(name)
-                for name, p in c.in_cols:  # "replace column": the expression sits on the input column
-                    raw = p.get("FriendlyExpression") or p.get("Expression")
-                    if raw:
-                        replaced[name] = tr(name, raw)
+                for made in c.derivations:
+                    if made.replaces:  # "replace column": the expression sits on the input column
+                        replaced[made.column] = tr(made.column, made.expression)
+                    else:
+                        exprs.append(f"{tr(made.column, made.expression or 'null')} as {self.q(made.column)}")
+                        new.append(made.column)
                 if replaced and pcols:
                     base = [f"{replaced[n]} as {self.q(n)}" if n in replaced else self.q(n) for n in pcols]
                     return add(key, c.name, "select\n" + ind(",\n".join(base + exprs)) + f"\nfrom {prev}", pcols + new)
@@ -243,16 +240,15 @@ class Generator:
                     rank[0] = 2
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(exprs)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "lookup":
-                joins = [(n, p["JoinToReferenceColumn"]) for n, p in c.in_cols if p.get("JoinToReferenceColumn")]
-                copies = [(n, p.get("CopyFromReferenceColumn", n)) for o in c.outputs for n, _dt, p in o.columns if "no match" not in (o.name or "").lower()]
+                joins, copies = list(lookup.joins), list(lookup.copies)
                 rt = comp_tables(pkg, c)
                 if wkey == "lookup_cache":
                     ref_cols = list(dict.fromkeys([b for _a, b in joins] + [b for _a, b in copies]))
                     notes.append(f"lookup '{c.name}' reads cache connection '{c.connection}', which a Cache Transform fills at run time: "
                                  "replace the placeholder with the model that holds those rows")
                     ref_sql = "(\n" + ind(self.placeholder([(b, "") for b in ref_cols], f"reference rows of cache connection '{c.connection}'")) + "\n)"
-                elif c.props.get("SqlCommand"):
-                    rsql, _ = self.conv(c.props["SqlCommand"], cat, me, notes)
+                elif c.query:
+                    rsql, _ = self.conv(c.query, cat, me, notes)
                     if self.conv_failed:
                         rank[0] = 2
                     ref_sql = "(\n" + ind(rsql) + "\n)"
@@ -293,14 +289,12 @@ class Generator:
                 return add(key, c.name, sql, (pcols + [a for a, _ in copies]) if pcols else None)
             if c.kind == "split":
                 conds = []
-                for o in c.outputs:
-                    raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
-                    if raw:
-                        s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
-                        if not ok:
-                            rank[0] = 2
-                            notes.append(f"split condition '{o.name}' needs review ({'; '.join(why)}): {raw}")
-                        conds.append((o.name, s))
+                for output, raw in c.conditions:
+                    s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
+                    if not ok:
+                        rank[0] = 2
+                        notes.append(f"split condition '{output}' needs review ({'; '.join(why)}): {raw}")
+                    conds.append((output, s))
                 mine = dict(conds).get(out)
                 where = mine if mine else ("not (" + " or ".join(f"coalesce({s}, false)" if self.dialect not in ("tsql", "fabric") else s for _n, s in conds) + ")" if conds else "1 = 1")
                 return add(key, f"{c.name} {out or ''}", f"select *\nfrom {prev}\nwhere {where}", pcols)
@@ -321,22 +315,16 @@ class Generator:
                 return add(key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])
             if c.kind == "convert":
                 ex, new = [], []
-                for o in c.outputs:
-                    for name, dt, p in o.columns:
-                        m = re.search(r"Columns\[(.+?)\]\}?$", p.get("SourceInputColumnLineageID", ""))
-                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt, c.stated_type(o.name, name))}) as {self.q(name)}")
-                        new.append(name)
+                for made in c.conversions:
+                    ex.append(f"cast({self.q(made.source)} as {self.sqltype(made.code, c.stated_type(made.output, made.column))}) as {self.q(made.column)}")
+                    new.append(made.column)
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "union":
                 # Union All maps each input's columns to its output columns by name; unmapped ones are NULL
                 out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
                 branches, mapped_all = [], bool(out_cols)
                 for (a, o), u in zip(df.upstream(ref), ups):
-                    mapping = {}
-                    for nm, p in c.inputs.get(df.edge_inputs.get((a, o, ref)), []):
-                        hit = re.search(r"Columns\[(.+?)\]\}?$", p.get("OutputColumnLineageID", ""))
-                        if hit:
-                            mapping[hit.group(1)] = nm
+                    mapping = c.union_mapping(df.edge_inputs.get((a, o, ref)))
                     if out_cols and mapping:
                         sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
                                else f"cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in out_cols]
@@ -346,25 +334,23 @@ class Generator:
                         branches.append(f"select * from {u}")
                 return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt, _stated in out_cols] if mapped_all else pcols)
             if c.kind == "merge_join":
-                jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
+                jt = c.join_type
                 notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
                 rank[0] = 2  # the join condition is a TODO, so the model cannot be right as generated
                 other = ups[1] if len(ups) > 1 else prev
                 return add(key, c.name, f"select a.*, b.*\nfrom {prev} as a\n{jt} join {other} as b\n    on 1 = 1 /* TODO join keys */", None)
             if c.kind == "scd":
-                kinds = defaultdict(list)
-                for n, p in c.in_cols:
-                    kinds[str(p.get("ColumnType", ""))].append(n)
-                extras["scd"] = {"key": kinds["1"], "type1": kinds["2"], "type2": kinds["3"], "fixed": kinds["4"]}
-                for k in kinds["1"]:
+                roles = c.dimension_roles
+                extras["scd"] = {"key": list(roles.key), "type1": list(roles.type1), "type2": list(roles.type2), "fixed": list(roles.fixed)}
+                for k in roles.key:
                     tests.append((k, "unique"))
                     tests.append((k, "not_null"))
-                notes.append(f"slowly changing dimension: history columns {kinds['3']} are tracked by snapshot {me}_snapshot; "
+                notes.append(f"slowly changing dimension: history columns {list(roles.type2)} are tracked by snapshot {me}_snapshot; "
                              f"this model holds current values. Decide whether consumers read the model or the snapshot")
                 names[key] = prev
                 return prev
             # script component, oledb command, custom or unknown component
-            n = len([ln for ln in c.props.get("SourceCode", "").splitlines() if ln.strip()])
+            n = c.script_lines
             notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
             # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
             have = {x.lower() for x in pcols or []}

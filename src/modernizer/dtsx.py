@@ -145,6 +145,85 @@ class Aggregation:
     source: str  # name of the input column it reads; "" when it reads none
 
 
+# Output column properties that name the column an output column is made from.
+LINK_PROPERTIES = ("SourceInputColumnLineageID", "InputColumnID", "SortColumnId", "AggregationColumnId", "CustomLineageID")
+JOIN_TYPES = {"0": "full outer", "1": "left", "2": "inner"}
+DIMENSION_ROLES = {"1": "key", "2": "type1", "3": "type2", "4": "fixed"}  # ColumnType of a slowly changing dimension input column
+
+
+def _name_in_id(link):
+    """The column name at the end of a column id such as "...Columns[Amount]"; "" when there is none."""
+    hit = re.search(r"Columns\[(.+?)\]\}?$", link or "")
+    return hit.group(1) if hit else ""
+
+
+@dataclass(frozen=True)
+class ColumnFacts:
+    """What the package states about one input or output column of a component."""
+    expression: str = ""  # derived column: the expression, with every column written as its id
+    friendly_expression: str = ""  # the same expression with column names
+    reference_column: str = ""  # lookup: the reference column whose value the column takes
+    links: tuple = ()  # ids of the columns an output column is made from (conversion, sort, merge join, aggregate)
+    feeds: str = ""  # union all: id of the output column an input column feeds
+    cache_column: str = ""  # cache transform: the cache column an input column fills
+    read_write: bool = False  # the component may change the input column in place
+    external_column: str = ""  # destination or command: the table column or parameter an input column is written to
+
+    @property
+    def text(self):
+        """The expression as a person reads it."""
+        return self.friendly_expression or self.expression
+
+
+def column_facts(props):
+    """ColumnFacts from the raw properties of an input or output column."""
+    return ColumnFacts(
+        expression=props.get("Expression") or "",
+        friendly_expression=props.get("FriendlyExpression") or "",
+        reference_column=props.get("CopyFromReferenceColumn") or "",
+        links=tuple(props[p].strip("#{}") for p in LINK_PROPERTIES if props.get(p)),
+        feeds=(props.get("OutputColumnLineageID") or "").strip("#{}"),
+        cache_column=props.get("CacheColumnName") or "",
+        read_write=props.get("usageType") == "readWrite",
+        external_column=props.get("externalColumn") or "",
+    )
+
+
+@dataclass(frozen=True)
+class Derivation:
+    """One column a Derived Column component computes."""
+    column: str
+    expression: str  # as a person reads it; "" when the package holds none
+    replaces: bool  # True: the value is written over the input column of that name
+
+
+@dataclass(frozen=True)
+class Conversion:
+    """One column a Data Conversion component adds."""
+    output: str
+    column: str
+    source: str  # name of the input column it converts
+    code: str  # SSIS type code it converts to
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """What a Lookup component compares and returns."""
+    joins: tuple  # ((input column, reference column), ...)
+    copies: tuple  # ((output column, reference column), ...) on the match output
+    no_match: str  # redirect | ignore | error_output | fail, see lookup_no_match
+    cached: bool  # reads a cache connection, not a table or query
+
+
+@dataclass(frozen=True)
+class DimensionRoles:
+    """How a Slowly Changing Dimension component treats its input columns."""
+    key: tuple
+    type1: tuple  # overwritten
+    type2: tuple  # history kept
+    fixed: tuple
+
+
 @dataclass
 class Component:
     ref: str
@@ -170,6 +249,91 @@ class Component:
     def stated_type(self, output, column):
         """The full type of an output column, or None when the package does not state it."""
         return self.out_types.get((output, column))
+
+    # ---- typed facts. Everything below reads the raw properties, so that no other module has to
+    # know an SSIS property name. They are computed on demand: the access mode is applied after parsing.
+    @property
+    def query(self):
+        """The SQL command the component runs; "" when it reads or writes a table by name."""
+        return self.props.get("SqlCommand") or ""
+
+    @property
+    def table_name(self):
+        """The table or view the component names, as written in the package; "" when it names none."""
+        return self.props.get("OpenRowset") or self.props.get("TableOrViewName") or self.props.get("BulkInsertTableName") or ""
+
+    @property
+    def script_lines(self):
+        """Number of non-empty lines of code in a script component."""
+        return len([line for line in self.props.get("SourceCode", "").splitlines() if line.strip()])
+
+    @property
+    def reads_cache(self):
+        """A lookup that reads a cache connection, which a Cache Transform fills at run time."""
+        return self.kind == "lookup" and str(self.props.get("ConnectionType", "0")) == "1"
+
+    @property
+    def reference_table(self):
+        """Fuzzy lookup: the reference table as written in the package; "" when it names none."""
+        return self.props.get("ReferenceTableName") or ""
+
+    @property
+    def term_reference(self):
+        """Term lookup: (reference table, reference column) as written, or None."""
+        table, column = self.props.get("RefTermTable"), self.props.get("RefTermColumn")
+        return (table, column) if table and column else None
+
+    @property
+    def join_type(self):
+        """Merge join: full outer, left or inner."""
+        return JOIN_TYPES.get(str(self.props.get("JoinType", "2")), "inner")
+
+    def facts(self, output, column):
+        """ColumnFacts of an output column; empty facts when the component has no such column."""
+        return next((column_facts(p) for o in self.outputs if o.name == output for n, _dt, p in o.columns if n == column), ColumnFacts())
+
+    def input_columns(self):
+        """[(input column refId, column name, lineage id, ColumnFacts)]"""
+        return [(ref, name, lid, column_facts(props)) for ref, name, lid, props in self.in_lineage]
+
+    @property
+    def derivations(self):
+        """Derived column: every column it adds, then every input column it replaces in place."""
+        added = [Derivation(name, column_facts(p).text, False) for o in self.outputs for name, _dt, p in o.columns]
+        return added + [Derivation(name, column_facts(p).text, True) for name, p in self.in_cols if column_facts(p).text]
+
+    @property
+    def conditions(self):
+        """Conditional split: [(output name, condition)] for the outputs that have one."""
+        return [(o.name, column_facts(o.props).text) for o in self.outputs if column_facts(o.props).text]
+
+    @property
+    def conversions(self):
+        """Data conversion: [Conversion], one per output column."""
+        return [Conversion(o.name, name, _name_in_id(p.get("SourceInputColumnLineageID")) or name, dt)
+                for o in self.outputs for name, dt, p in o.columns]
+
+    def union_mapping(self, input_name):
+        """Union all: {output column: input column} for the input of that name."""
+        return {_name_in_id(p.get("OutputColumnLineageID")): name for name, p in self.inputs.get(input_name, [])
+                if _name_in_id(p.get("OutputColumnLineageID"))}
+
+    @property
+    def lookup(self):
+        joins = tuple((name, p["JoinToReferenceColumn"]) for name, p in self.in_cols if p.get("JoinToReferenceColumn"))
+        copies = tuple((name, p.get("CopyFromReferenceColumn", name)) for o in self.outputs for name, _dt, p in o.columns
+                       if "no match" not in (o.name or "").lower())
+        return Lookup(joins, copies, lookup_no_match(self), self.reads_cache)
+
+    @property
+    def dimension_roles(self):
+        """Slowly changing dimension: the input columns by the role the component gives them."""
+        roles = {role: [] for role in DIMENSION_ROLES.values()}
+        for name, p in self.in_cols:
+            role = DIMENSION_ROLES.get(str(p.get("ColumnType", "")))
+            if role:
+                roles[role].append(name)
+        return DimensionRoles(**{role: tuple(names) for role, names in roles.items()})
 
 
 @dataclass
