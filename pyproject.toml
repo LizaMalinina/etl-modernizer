@@ -20,3 +20,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 modernizer = ["*.md"]
+
+[tool.pytest.ini_options]
+markers = ["slow: builds dbt projects (about half a minute); deselect with -m \"not slow\""]
