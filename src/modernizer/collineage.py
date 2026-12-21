@@ -375,7 +375,7 @@ class FlowTracer:
     def _from_cache(self, comp, ref_column):
         """A lookup on a cache connection reads what a Cache Transform on the same connection wrote."""
         fills = []
-        for task in self.pkg.tasks:
+        for task in self.pkg.running_tasks:
             for c in (task.dataflow.components.values() if task.dataflow else []):
                 if c.kind == "cache_transform" and c.connection == comp.connection:
                     for _r, name, lid, facts in c.input_columns():
@@ -394,6 +394,7 @@ class FlowTracer:
     def destination_columns(self, dest):
         """One row per mapped column of a destination component."""
         target = dest_table(self.pkg, dest) if dest.kind == "destination" else f"files.export.{sqlx.snake(dest.connection or dest.name)}"
+        target = target or "(the destination names no table)"
         where = dict(package=self.pkg.name, task=self.task.name, component=dest.name, target=target,
                      remark=f"target {dest.dynamic}" if dest.dynamic else "")
         if not dest.in_lineage:  # the package records no column mapping for this destination: say so, do not skip it
@@ -653,7 +654,7 @@ def column_lineage(packages):
     """
     rows = []
     for pkg in packages:
-        for task in pkg.tasks:
+        for task in pkg.running_tasks:
             if task.dataflow:
                 tracer = FlowTracer(pkg, task)
                 feeds_something = {source for source, _output, _target in task.dataflow.edges}

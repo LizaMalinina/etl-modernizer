@@ -215,7 +215,7 @@ def rows_of(gen, model, tables):
         for name, (columns, rows) in tables.items():
             db.execute(f"create table {name} ({columns})")
             db.executemany(f"insert into {name} values ({', '.join('?' * len(rows[0]))})", rows)
-        return sorted(db.execute(sql).fetchall())
+        return sorted(db.execute(sql).fetchall(), key=lambda row: [(value is None, value) for value in row])  # NULLs last
 
 
 ORDERS_AND_CUSTOMERS = {"stg_dwh_stg__orders": ("OrderID int, CustomerID int", [(1, 10), (2, None), (3, 30)]),

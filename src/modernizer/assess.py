@@ -25,6 +25,9 @@ WEIGHTS = {
     "split": (2, "review", "becomes a where clause; rejected rows should become a test"),
     "aggregate": (2, "auto", ""),
     "sort": (0.5, "dropped", "ordering is not needed in a warehouse model"),
+    "sort_distinct": (2, "review", "sort that removes rows with duplicate sort values: becomes one row per key; which row is kept is not defined, as in SSIS"),
+    "destination_unnamed": (3, "manual", "destination names no table (it writes through a SQL command or a variable): no model is generated for it"),
+    "disabled": (0, "dropped", "disabled in the package: it does not run, so nothing is generated for it; enable or delete it before the migration"),
     "union": (1, "auto", ""),
     "merge_join": (3, "review", "join keys come from upstream sort order; confirm them"),
     "multicast": (0.5, "dropped", "a dbt model can be referenced many times"),
@@ -185,6 +188,10 @@ def component_key(c):
         return "source_table"
     if c.reads_cache:
         return "lookup_cache"
+    if c.removes_duplicates:
+        return "sort_distinct"
+    if c.kind == "destination" and not c.table_name:
+        return "destination_unnamed"
     return c.kind if c.kind in WEIGHTS else "unknown"
 
 
@@ -245,6 +252,10 @@ def assess(packages: list[Package], effort=None, procedures=None):
     taken = set()
     for pkg in packages:
         for t in pkg.tasks:
+            if t.disabled:  # it does not run: listed with the reason, not converted
+                inside = f"{len(t.dataflow.components)} components" if t.dataflow else t.kind.replace("_", " ")
+                items.append(_item(pkg.name, t.name, t.name, "disabled", inside))
+                continue
             if t.kind == "dataflow" and t.dataflow:
                 df = t.dataflow
                 if t.prop_expressions:  # for example "[Lookup].[SqlCommand]": the query is built at run time

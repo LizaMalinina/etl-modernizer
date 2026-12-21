@@ -223,7 +223,7 @@ class Lookup:
 @dataclass(frozen=True)
 class MergeJoin:
     """What a Merge Join component joins. SSIS joins two sorted inputs on the first columns of their sort keys."""
-    join_type: str  # full outer | left | inner; a left join keeps every row of the left input
+    join_type: str  # full outer | left | inner; "" when the package holds a code this tool does not know. A left join keeps the left input
     left: str  # name of the left input; "" when the package lists no inputs
     right: str
     keys: tuple  # ((left column, right column), ...); empty when the package does not state the sort keys of both inputs
@@ -261,6 +261,7 @@ class Component:
     dynamic: str = ""  # why the table or query is only known at run time, if so
     out_types: dict = field(default_factory=dict)  # (output name, column name) -> ColumnType
     aggregations: list = field(default_factory=list)  # [Aggregation], for an Aggregate component
+    error_outputs: list = field(default_factory=list)  # names of the outputs that receive the rows the component failed on
 
     def stated_type(self, output, column):
         """The full type of an output column, or None when the package does not state it."""
@@ -314,7 +315,8 @@ class Component:
         side_of = {ref: ("left" if facts.input == left else "right", name) for ref, name, _lid, facts in columns if facts.input in (left, right)}
         made = [(name, *side_of.get((column_facts(p).links or ("",))[0], ("", ""))) for o in self.outputs for name, _dt, p in o.columns]
         stated = bool(made) and left != "" and right != "" and all(side for _name, side, _source in made)
-        return MergeJoin(JOIN_TYPES.get(str(self.props.get("JoinType", "2")), "inner"), left, right, keys, tuple(made) if stated else (),
+        # an absent join type is the SSIS default, inner; a code this tool does not know stays unknown
+        return MergeJoin(JOIN_TYPES.get(str(self.props.get("JoinType", "2")), ""), left, right, keys, tuple(made) if stated else (),
                          str(self.props.get("TreatNullsAsEqual", "true")).lower() == "true")
 
     def facts(self, output, column):
@@ -333,8 +335,27 @@ class Component:
 
     @property
     def conditions(self):
-        """Conditional split: [(output name, condition)] for the outputs that have one."""
-        return [(o.name, column_facts(o.props).text) for o in self.outputs if column_facts(o.props).text]
+        """Conditional split: [(output name, condition)] for the outputs that have one, in the order SSIS tests them.
+
+        A row leaves through the first output whose condition it meets, so the order is part of the logic.
+        Outputs without a stated order keep the order of the package, after the ones that state it.
+        """
+        stated = [(o, column_facts(o.props).text) for o in self.outputs if column_facts(o.props).text]
+        order = {id(o): _whole(o.props.get("EvaluationOrder")) if (o.props.get("EvaluationOrder") or "").isdigit() else len(stated) + i
+                 for i, (o, _text) in enumerate(stated)}
+        return [(o.name, text) for o, text in sorted(stated, key=lambda pair: order[id(pair[0])])]
+
+    @property
+    def removes_duplicates(self):
+        """Sort: rows with the same sort key are reduced to one."""
+        return self.kind == "sort" and str(self.props.get("EliminateDuplicates", "")).lower() == "true"
+
+    @property
+    def sort_keys(self):
+        """Sort: the input columns it sorts by, in key order."""
+        keyed = [(abs(int(p["NewSortKeyPosition"])), name) for name, p in self.in_cols
+                 if re.fullmatch(r"-?[1-9]\d*", str(p.get("NewSortKeyPosition", "")))]
+        return [name for _position, name in sorted(keyed)]
 
     @property
     def conversions(self):
@@ -391,6 +412,7 @@ class Task:
     sql_source: str = "DirectInput"  # DirectInput | Variable | FileConnection
     prop_expressions: dict = field(default_factory=dict)  # property name -> SSIS expression
     note: str = ""
+    disabled: bool = False  # the task, or a container it sits in, is disabled: it does not run
 
 
 @dataclass
@@ -403,6 +425,11 @@ class Package:
     variables: dict = field(default_factory=dict)  # "Namespace::Name" -> value, or None when it is an expression
     constraint_expressions: list = field(default_factory=list)  # (from_ref, to_ref, expression)
     format_version: int | None = None
+
+    @property
+    def running_tasks(self):
+        """The tasks that run: everything but disabled tasks and the contents of disabled containers."""
+        return [task for task in self.tasks if not task.disabled]
 
 
 def _props(el):
@@ -523,8 +550,10 @@ def _component(el):
                 source = input_names.get(link) or (by_position.group(1) if by_position else "")
                 code = str(facts.get("AggregationType", "0"))
                 aggregations.append(Aggregation(o.name, name, AGGREGATE_FUNCTIONS.get(code, f"unknown ({code})"), source))
+    error_outputs = [o.get("name") for o in el.findall("outputs/output") if o.get("isErrorOut") == "true"]
     return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
-                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage, out_types=out_types, aggregations=aggregations)
+                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage, out_types=out_types, aggregations=aggregations,
+                     error_outputs=error_outputs)
 
 
 def _dataflow(pipeline):
@@ -573,13 +602,22 @@ def _apply_access_mode(comp, variables):
         from_variable("SqlCommandVariable", "SqlCommand")
 
 
-def _walk(parent, conn_by_id, tasks, container=None, event=None):
+def _is_disabled(executable):
+    """A disabled executable does not run. Format 8 writes an attribute, format 6 a property element."""
+    def yes(text):
+        return (text or "").strip().lower() in ("true", "1", "-1")
+    return yes(executable.get(f"{DTS}Disabled")) or any(
+        p.get(f"{DTS}Name") == "Disabled" and yes(p.text) for p in executable.findall(f"{DTS}Property"))
+
+
+def _walk(parent, conn_by_id, tasks, container=None, event=None, disabled=False):
     """Collect the executables under `parent`, including those inside containers and event handlers."""
     execs = parent.find(f"{DTS}Executables")
     for e in (execs.findall(f"{DTS}Executable") if execs is not None else []):
         etype = e.get(f"{DTS}ExecutableType") or e.get(f"{DTS}CreationName") or ""
         kind = task_kind(etype)
-        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container, event=event)
+        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container, event=event,
+                 disabled=disabled or _is_disabled(e))
         t.prop_expressions = {pe.get(f"{DTS}Name"): (pe.text or "").strip() for pe in e.findall(f"{DTS}PropertyExpression")}
         od = e.find(f"{DTS}ObjectData")
         if od is not None:
@@ -600,15 +638,15 @@ def _walk(parent, conn_by_id, tasks, container=None, event=None):
                 t.child_package = (pn.text or "").strip() if pn is not None else None
         tasks.append(t)
         if kind in CONTAINERS:
-            _walk(e, conn_by_id, tasks, container=t.name, event=event)
-        _walk_handlers(e, conn_by_id, tasks, owner=t.name)
+            _walk(e, conn_by_id, tasks, container=t.name, event=event, disabled=t.disabled)
+        _walk_handlers(e, conn_by_id, tasks, owner=t.name, disabled=t.disabled)
 
 
-def _walk_handlers(parent, conn_by_id, tasks, owner=None):
+def _walk_handlers(parent, conn_by_id, tasks, owner=None, disabled=False):
     handlers = parent.find(f"{DTS}EventHandlers")
     for h in (handlers.findall(f"{DTS}EventHandler") if handlers is not None else []):
         name = h.get(f"{DTS}EventName") or h.get(f"{DTS}CreationName") or "event"
-        _walk(h, conn_by_id, tasks, container=owner, event=name)
+        _walk(h, conn_by_id, tasks, container=owner, event=name, disabled=disabled)
 
 
 def _connection(cm, scope="package"):

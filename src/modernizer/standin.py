@@ -60,7 +60,7 @@ def source_columns(packages):
     """{'catalog.schema.table' (lower case): {column: duckdb type or ''}} for everything the packages read."""
     cols = {}
     for pkg in packages:
-        for t in pkg.tasks:
+        for t in pkg.running_tasks:
             if t.kind == "sql" and t.sql:
                 cat = catalog_of(pkg.connections.get(t.connection))
                 _from_query(cols, cat, t.sql)

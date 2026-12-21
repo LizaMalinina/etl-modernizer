@@ -14,7 +14,8 @@ PROPERTY_NAMES = [
     "Expression", "FriendlyExpression", "JoinToReferenceColumn", "CopyFromReferenceColumn", "NoMatchBehavior", "JoinType",
     "NumKeyColumns", "TreatNullsAsEqual", "cachedSortKeyPosition", "sortKeyPosition", "ColumnType", "AggregationType", "AggregationColumnId", "SourceInputColumnLineageID", "OutputColumnLineageID",
     "InputColumnID", "SortColumnId", "CustomLineageID", "CacheColumnName", "ReferenceTableName", "RefTermTable", "RefTermColumn",
-    "UserComponentTypeName", "usageType", "externalColumn",
+    "UserComponentTypeName", "usageType", "externalColumn", "EliminateDuplicates", "NewSortKeyPosition", "EvaluationOrder", "isErrorOut",
+    "Disabled",
 ]
 
 
