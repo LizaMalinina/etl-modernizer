@@ -93,8 +93,8 @@ def main():
             with_unknown.append(rel)
         models += len(gen.models)
         for m in gen.models:
-            if m["rank"] == 0 and any("could not parse SQL" in n for n in m["notes"]):
-                auto_unparsed.append(f"{rel}: {m['name']}")
+            if m.rank == 0 and any("could not parse SQL" in n for n in m.notes):
+                auto_unparsed.append(f"{rel}: {m.name}")
         for t in pkg.tasks:
             if t.kind == "other":
                 unknown_task[t.exec_type] += 1

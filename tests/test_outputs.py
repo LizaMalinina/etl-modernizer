@@ -57,7 +57,7 @@ def test_report_shows_every_package_and_model_and_treats_names_as_text(packages)
     result["hotspots"][0]["note"] = 'a note with <script>alert(1)</script> & "quotes"'
     html = render(result, gen, crypto.inventory(packages, {}, [], None), "duckdb", title="Estate <one> & two")
     assert "{{" not in html and "{%" not in html  # nothing left unrendered
-    assert all(f"<b>{p.name}</b>" in html for p in packages) and all(f"{m['folder']}/{m['name']}" in html for m in gen.models)
+    assert all(f"<b>{p.name}</b>" in html for p in packages) and all(f"{m.folder}/{m.name}" in html for m in gen.models)
     assert "<title>Estate &lt;one&gt; &amp; two</title>" in html and "<script>" not in html and "&lt;script&gt;" in html
     assert html.count("<svg") == 1 and "DuckDB with dbt" in html  # the lineage picture is markup, on purpose
     totals = result["totals"]
@@ -142,7 +142,7 @@ def generated(*components, edges, edge_inputs=None):
     flow = DataFlow(components={c.ref: c for c in components}, edges=edges, edge_inputs=edge_inputs or {})
     packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Flow", "dataflow", "", dataflow=flow)], [])]
     gen = Generator(packages, assess(packages), "duckdb").run()
-    return gen, next(m for m in gen.models if m["folder"] == "marts")
+    return gen, next(m for m in gen.models if m.folder == "marts")
 
 
 def mart_of(*components, edges):
@@ -157,9 +157,9 @@ def test_a_merge_join_keeps_its_join_type_and_is_never_called_done():
         flow_component("Join", "merge_join", {"JoinType": "1"}, outs=[("OrderID", {}), ("Name", {})]),
         flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactOrders]"}, ins=["OrderID", "Name"], col_map=[("OrderID", "OrderID", "i4"), ("Name", "Name", "wstr")]),
         edges=[("Orders", "Out", "Join"), ("Customers", "Out", "Join"), ("Join", "Out", "Dest")])
-    sql = "\n".join(body for _name, body in model["ctes"])
+    sql = "\n".join(body for _name, body in model.ctes)
     assert "from orders as a\nleft join customers as b\n    on 1 = 1 /* TODO join keys */" in sql
-    assert model["rank"] == 2 and any("join keys come from the upstream sort order" in note for note in model["notes"])
+    assert model.rank == 2 and any("join keys come from the upstream sort order" in note for note in model.notes)
 
 
 MERGE_JOIN_XML = r"""<component refId="P\F\Join" componentClassID="Microsoft.MergeJoin" name="Join"><properties>
@@ -230,24 +230,24 @@ def test_the_parser_states_the_keys_sides_and_columns_of_a_merge_join():
 def test_a_merge_join_is_generated_from_the_keys_the_package_states():
     """The left input stays on the left whatever the order of the paths, and a NULL key matches a NULL key as in SSIS."""
     _join, (gen, model) = merge_join_model()
-    sql = "\n".join(body for _name, body in model["ctes"])
+    sql = "\n".join(body for _name, body in model.ctes)
     assert "select\n    a.OrderID,\n    a.CustomerID,\n    b.Name as CustomerName\nfrom orders as a\nleft join customers as b\n    on a.CustomerID is not distinct from b.CustomerID" in sql
-    assert model["rank"] == 1 and any("a NULL key matches a NULL key" in note for note in model["notes"])
+    assert model.rank == 1 and any("a NULL key matches a NULL key" in note for note in model.notes)
     assert rows_of(gen, model, ORDERS_AND_CUSTOMERS) == [(1, 10, "Ann"), (2, None, "Nobody"), (3, 30, None)]
 
 
 def test_a_merge_join_that_does_not_match_null_keys_compares_with_equals():
     _join, (gen, model) = merge_join_model(nulls="false")
-    assert "on a.CustomerID = b.CustomerID" in "\n".join(body for _name, body in model["ctes"]) and not model["notes"]
+    assert "on a.CustomerID = b.CustomerID" in "\n".join(body for _name, body in model.ctes) and not model.notes
     assert rows_of(gen, model, ORDERS_AND_CUSTOMERS) == [(1, 10, "Ann"), (2, None, None), (3, 30, None)]
 
 
 def test_a_merge_join_whose_sort_keys_are_not_all_stated_stays_manual_work():
     join, (_gen, model) = merge_join_model(left_key="")
     assert join.merge_join.keys == () and len(join.merge_join.columns) == 3
-    sql = "\n".join(body for _name, body in model["ctes"])
+    sql = "\n".join(body for _name, body in model.ctes)
     assert "from orders as a\nleft join customers as b\n    on 1 = 1 /* TODO join keys */" in sql and "b.Name as CustomerName" in sql
-    assert model["rank"] == 2 and any("must be filled in" in note for note in model["notes"])
+    assert model.rank == 2 and any("must be filled in" in note for note in model.notes)
 
 
 AGGREGATE_XML = r"""<component refId="P\F\Agg" componentClassID="Microsoft.Aggregate" name="Agg"><properties/>
@@ -288,15 +288,15 @@ def test_an_aggregate_becomes_a_group_by_and_an_unknown_function_is_not_replaced
         flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactTotals]"}, ins=["Region", "Total", "Rows", "Odd"],
                        col_map=[("Region", "Region", "wstr"), ("Total", "Total", "numeric"), ("Rows", "Rows", "i4"), ("Odd", "Odd", "i4")]),
         edges=[("Sales", "Out", "Totals"), ("Totals", "Out", "Dest")])
-    sql = " ".join(" ".join(body.split()) for _name, body in model["ctes"])
+    sql = " ".join(" ".join(body.split()) for _name, body in model.ctes)
     assert "select Region, sum(Amount) as Total, count(*) as Rows, null /* TODO aggregation unknown (42) of Amount */ as Odd from sales group by Region" in sql
-    assert model["rank"] == 2 and any("aggregation this tool does not know (unknown (42))" in note for note in model["notes"])
+    assert model.rank == 2 and any("aggregation this tool does not know (unknown (42))" in note for note in model.notes)
 
 
 def test_the_sample_estate_aggregate_is_generated(packages):
     gen = Generator(packages, assess(packages), "duckdb").run()
-    balance = next(m for m in gen.models if m["name"] == "fct_gl_balance")
-    sql = " ".join(" ".join(body.split()) for _name, body in balance["ctes"])
+    balance = next(m for m in gen.models if m.name == "fct_gl_balance")
+    sql = " ".join(" ".join(body.split()) for _name, body in balance.ctes)
     assert "sum(Amount) as Amount from apply_allocation_rules group by AccountCode, PeriodKey" in sql
 
 
@@ -325,8 +325,8 @@ def test_a_conversion_keeps_the_length_and_precision_the_package_states(target, 
                        col_map=[("CityText", "CityText", "str"), ("Price", "Price", "numeric"), ("Bare", "Bare", "numeric")]))},
         edges=[("S", "Out", "Convert"), ("Convert", "Out", "Dest")])
     packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Flow", "dataflow", "", dataflow=flow)], [])]
-    model = next(m for m in Generator(packages, assess(packages), target).run().models if m["folder"] == "marts")
-    sql = "\n".join(body for _name, body in model["ctes"])
+    model = next(m for m in Generator(packages, assess(packages), target).run().models if m.folder == "marts")
+    sql = "\n".join(body for _name, body in model.ctes)
     assert f"cast(City as {text}) as CityText" in sql and f"cast(Amount as {number}) as Price" in sql
     assert "cast(Amount as DECIMAL(18, 4)) as Bare" in sql  # no precision stated: the default shape, as before
 
@@ -336,7 +336,7 @@ def test_the_project_can_be_rendered_without_a_disk(packages, tmp_path):
     files = gen.render()
     assert {"dbt_project.yml", "MIGRATION_NOTES.md", "models/staging/_sources.yml"} <= set(files)
     assert sum(path.endswith(".sql") and path.startswith("models/") for path in files) == len(gen.models) + len(gen.staging)
-    model = next(m for m in gen.models if m["name"] == "fct_gl_balance")
+    model = next(m for m in gen.models if m.name == "fct_gl_balance")
     assert files["models/marts/fct_gl_balance.sql"] == gen.render_model(model) and "-- Status: " in gen.render_model(model)
     assert files == gen.render()  # rendering changes nothing
     gen.write(tmp_path)

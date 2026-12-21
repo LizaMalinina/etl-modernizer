@@ -62,7 +62,7 @@ def build_one(packages, work):
     res = dbtRunner().invoke(["build", "--project-dir", str(proj), "--profiles-dir", str(proj), "--quiet", "--log-level", "none",
                               "--no-partial-parse", "--target-path", str(work / "target"),
                               "--log-path", str(work / "logs")])
-    rank = {m["name"]: STATUS[m["rank"]] for m in gen.models}
+    rank = {m.name: STATUS[m.rank] for m in gen.models}
     if res.result is None or not hasattr(res.result, "results"):
         why = str(res.exception)[:300] if res.exception else "dbt did not return results"
         return [(name, label, False, why) for name, label in rank.items()]

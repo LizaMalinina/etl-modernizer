@@ -50,10 +50,10 @@ def test_a_destination_without_input_still_gets_a_model_so_readers_resolve(tmp_p
                      + component("Dest", "Microsoft.OLEDBDestination", prop("OpenRowset", "[dw].[Copy]")),
                      '<path startId="Package\\DF\\Src.Outputs[Out]" endId="Package\\DF\\Dest.Inputs[In]" />')
     _pk, r, g = generate(tmp_path, writer, reader)
-    names = {m["name"] for m in g.models}
+    names = {m.name for m in g.models}
     assert names == {"int_orphan", "int_copy"} and len(g.models) == r["totals"]["models"]
-    orphan = next(m for m in g.models if m["name"] == "int_orphan")
-    assert orphan["rank"] == 2 and any("no input" in n for n in orphan["notes"])
+    orphan = next(m for m in g.models if m.name == "int_orphan")
+    assert orphan.rank == 2 and any("no input" in n for n in orphan.notes)
     assert "{{ ref('int_orphan') }}" in (tmp_path / "out/models/intermediate/int_copy.sql").read_text(encoding="utf-8")
 
 
@@ -73,7 +73,7 @@ def test_reserved_words_and_odd_component_names_give_valid_sql(tmp_path):
                     '<outputColumn name="Line Total" dataType="r8" /></outputColumns></output></outputs>')
     dest = component("1st Dest", "Microsoft.OLEDBDestination", prop("OpenRowset", "[dw].[T2]"))
     _pk, _r, g = generate(tmp_path, package("P", src + dest, '<path startId="Package\\DF\\Order.Outputs[Out]" endId="Package\\DF\\1st Dest.Inputs[In]" />'))
-    name, body = g.models[0]["ctes"][0]
+    name, body = g.models[0].ctes[0]
     assert name == "step_order" and 'select "Group", "Line Total"' in body
 
 

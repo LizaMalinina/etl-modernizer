@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import textwrap
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import sqlglot
@@ -30,6 +31,28 @@ SOURCE_PROBLEMS = {
 
 def ind(s, n=4):
     return textwrap.indent(s, " " * n)
+
+
+@dataclass
+class Model:
+    """One draft dbt model: the SQL it is made of and what a person still has to do."""
+    name: str
+    folder: str  # staging | intermediate | marts
+    package: str  # the SSIS package and task it was converted from
+    task: str
+    table: str  # the table whose load it replaces, as catalog.schema.table
+    config: dict = field(default_factory=lambda: {"materialized": "table"})
+    ctes: list = field(default_factory=list)  # [(name, SQL)], in order
+    last: str = ""  # the CTE the model selects from
+    cols: list | None = None  # its column names; None when they are not known
+    final_cols: list = field(default_factory=list)  # [(pipeline column, table column)] from the destination's mapping
+    col_types: dict = field(default_factory=dict)  # column -> SSIS type code or check class, where known
+    key: list = field(default_factory=list)  # columns that identify a row, where the package says so
+    gap_cols: list = field(default_factory=list)  # select expressions for columns other models read but the flow does not make
+    tests: list = field(default_factory=list)  # [(column, dbt test)]
+    notes: list = field(default_factory=list)  # open points, written as TODO lines
+    rank: int = 0  # 0 AUTO, 1 REVIEW, 2 MANUAL WORK NEEDED
+    extras: dict = field(default_factory=dict)  # "scd": roles of a slowly changing dimension; "self_ref": lookup on its own table
 
 
 class Generator:
@@ -386,8 +409,7 @@ class Generator:
         for w in self.result["writers"]:
             pkg = self.pk[w.package]
             task = w.task_obj or next(t for t in pkg.tasks if t.name == w.task)
-            m = {"name": w.model, "folder": w.folder, "package": w.package, "task": w.task, "table": w.table,
-                 "config": {"materialized": "table"}, "tests": [], "notes": [], "extras": {}}
+            m = Model(w.model, w.folder, w.package, w.task, w.table)
             if w.kind == "dataflow":
                 up = task.dataflow.upstream(w.comp_ref)
                 a, o = up[0] if up else (None, None)
@@ -400,28 +422,28 @@ class Generator:
                     last, cols, tests, rank, extras = "todo_no_input", [e for e, _dt in expected] or None, [], 2, {}
                 else:
                     ctes, last, cols, notes, tests, rank, extras = self.build_flow(pkg, task, a, o, w.model)
-                m.update(ctes=ctes, last=last, cols=cols, notes=notes, tests=tests, rank=rank, extras=extras)
+                m.ctes, m.last, m.cols, m.notes, m.tests, m.rank, m.extras = ctes, last, cols, notes, tests, rank, extras
                 if w.table.startswith("files.export."):
-                    m["rank"] = max(m["rank"], 1)
-                    m["notes"].append(f"SSIS wrote these rows to the file or blob destination '{task.dataflow.components[w.comp_ref].name}': "
+                    m.rank = max(m.rank, 1)
+                    m.notes.append(f"SSIS wrote these rows to the file or blob destination '{task.dataflow.components[w.comp_ref].name}': "
                                       "schedule the export from this model outside dbt")
                 if "self_ref" in extras:
-                    m["config"] = {"materialized": "incremental"}
-                    m["rank"] = 2
-                    m["notes"].append(f"lookup '{extras['self_ref']}' reads this model's own table (insert only new rows): generated as an append-only "
+                    m.config = {"materialized": "incremental"}
+                    m.rank = 2
+                    m.notes.append(f"lookup '{extras['self_ref']}' reads this model's own table (insert only new rows): generated as an append-only "
                                       "incremental model; choose a unique_key and confirm the load semantics")
                 dest = task.dataflow.components[w.comp_ref]
                 if dest.col_map and a is not None:
                     # the model exposes the old table's column names, in the destination's mapping order
                     to_table = {p: e for p, e, _dt in dest.col_map}
-                    m["final_cols"] = [(p, e) for p, e, _dt in dest.col_map]
-                    m["col_types"] = {e: dt for _p, e, dt in dest.col_map}
-                    m["cols"] = [e for _p, e, _dt in dest.col_map]
-                    m["tests"] = [(to_table.get(col, col), t) for col, t in tests if col in to_table or not dest.col_map]
+                    m.final_cols = [(p, e) for p, e, _dt in dest.col_map]
+                    m.col_types = {e: dt for _p, e, dt in dest.col_map}
+                    m.cols = [e for _p, e, _dt in dest.col_map]
+                    m.tests = [(to_table.get(col, col), t) for col, t in tests if col in to_table or not dest.col_map]
                     if "scd" in extras:
                         extras["scd"] = {k: [to_table.get(c, c) for c in v] for k, v in extras["scd"].items()}
                 if "scd" in extras and extras["scd"]["key"]:
-                    m["key"] = extras["scd"]["key"]
+                    m.key = extras["scd"]["key"]
                     self.snapshots.append((w.model, extras["scd"]))
             else:
                 cat = catalog_of(pkg.connections.get(task.connection))
@@ -452,28 +474,28 @@ class Generator:
         """Several tasks loading one table became several models: say so, a person must combine them."""
         by_table = defaultdict(list)
         for m in self.models:
-            by_table[m["table"]].append(m)
+            by_table[m.table].append(m)
         for table, ms in by_table.items():
             if len(ms) > 1:
-                names = ", ".join(x["name"] for x in ms)
+                names = ", ".join(x.name for x in ms)
                 for m in ms:
-                    m["notes"].append(f"{table} is loaded by {len(ms)} tasks, which became models {names}: combine them into one model")
-                    m["rank"] = max(m["rank"], 1)
+                    m.notes.append(f"{table} is loaded by {len(ms)} tasks, which became models {names}: combine them into one model")
+                    m.rank = max(m.rank, 1)
 
     def _flag_unclassified_leaves(self):
         """A table that nothing else reads and that is not named as a dimension or fact may be a mart: a person decides."""
-        body = "\n".join(sql for m in self.models for _n, sql in m["ctes"])
+        body = "\n".join(sql for m in self.models for _n, sql in m.ctes)
         for m in self.models:
-            if m["folder"] == "intermediate" and "{{ ref('%s') }}" % m["name"] not in body:
-                m["notes"].append("no other model reads this one and its table is not named as a dimension or fact: "
+            if m.folder == "intermediate" and "{{ ref('%s') }}" % m.name not in body:
+                m.notes.append("no other model reads this one and its table is not named as a dimension or fact: "
                                   "if it is consumed directly, rename it dim_* or fct_* and move it to marts")
 
     def _break_cycles(self):
         """dbt cannot build models that depend on each other. SSIS can: a package may read a table,
         stage changes and write the same table back. Inside such a cycle each model reads the other
         tables as they were before the load (a source), and is marked for manual work."""
-        refs = {m["name"]: set(re.findall(r"\{\{ ref\('([^']+)'\) \}\}", "\n".join(sql for _n, sql in m["ctes"]))) for m in self.models}
-        by_name = {m["name"]: m for m in self.models}
+        refs = {m.name: set(re.findall(r"\{\{ ref\('([^']+)'\) \}\}", "\n".join(sql for _n, sql in m.ctes))) for m in self.models}
+        by_name = {m.name: m for m in self.models}
 
         def reaches(start, goal, seen):
             for nxt in refs.get(start, ()):
@@ -485,21 +507,21 @@ class Generator:
         for name in sorted(in_cycle):
             m, cut = by_name[name], []
             for other in sorted(refs[name] & in_cycle):
-                cat, schema, table = sqlx.TableId.parse(by_name[other]["table"])
+                cat, schema, table = sqlx.TableId.parse(by_name[other].table)
                 jinja = "{{ ref('%s') }}" % self.staging_model(f"{sqlx.snake(cat)}_{sqlx.snake(schema)}", cat, schema, table)
-                m["ctes"] = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m["ctes"]]
+                m.ctes = [(n, sql.replace("{{ ref('%s') }}" % other, jinja)) for n, sql in m.ctes]
                 cut.append(other)
             if cut:
-                m["rank"] = 2
-                m["notes"].append(f"circular dependency with {', '.join(cut)} in the SSIS load: this model reads those tables as they were "
+                m.rank = 2
+                m.notes.append(f"circular dependency with {', '.join(cut)} in the SSIS load: this model reads those tables as they were "
                                   "before the load (as sources); decide the real order or merge the models")
 
     def _flag_self_reads(self):
         for m in self.models:
-            body = "\n".join(sql for _n, sql in m["ctes"])
-            if "{{ this }}" in body and "is_incremental()" not in body and m["config"].get("materialized") != "incremental":
-                m["rank"] = 2
-                m["notes"].append("reads its own table outside an incremental model: the build fails until the table exists; make the model incremental")
+            body = "\n".join(sql for _n, sql in m.ctes)
+            if "{{ this }}" in body and "is_incremental()" not in body and m.config.get("materialized") != "incremental":
+                m.rank = 2
+                m.notes.append("reads its own table outside an incremental model: the build fails until the table exists; make the model incremental")
 
     def _sql_model(self, m, w, cat):
         s = w.stmt
@@ -513,7 +535,7 @@ class Generator:
                     if isinstance(side, exp.Column) and side.table == tgt_alias:
                         key.append(side.name)
             key = list(dict.fromkeys(key))
-            m["config"] = {"materialized": "incremental", "unique_key": key or None}
+            m.config = {"materialized": "incremental", "unique_key": key or None}
             notes.append("MERGE became an incremental model keyed on " + (", ".join(key) or "?") + "; the source query is not yet filtered to changed rows")
         elif w.kind == "select_into":
             sel = s.copy()
@@ -541,7 +563,7 @@ class Generator:
                         keep.append(p)
                 if key:
                     first.set("where", exp.Where(this=exp.and_(*keep)) if keep else None)
-                    m["config"] = {"materialized": "incremental", "unique_key": key}
+                    m.config = {"materialized": "incremental", "unique_key": key}
                     notes.append(f"'insert only new keys' (NOT EXISTS against the target) became an incremental model keyed on {', '.join(key)}; "
                                  "note that dbt will also update existing keys unless merge_update_columns is restricted")
             if not key:
@@ -552,57 +574,56 @@ class Generator:
         col_types = reconcile.infer_select_classes(sel, cat, self.known_classes())
         of_target = self.known_classes().get(w.table.lower(), {})
         col_types.update({c: of_target[c.lower()] for c in (sqlx.select_columns(tree) or []) if c.lower() in of_target})
-        if col_types:
-            m["col_types"] = col_types
+        m.col_types = col_types
         if len(key) == 1:
-            m["tests"] += [(key[0], "unique"), (key[0], "not_null")]
-        m.update(ctes=[("final", sql)], last="final", cols=sqlx.select_columns(tree), notes=notes, rank=1, key=key)
+            m.tests += [(key[0], "unique"), (key[0], "not_null")]
+        m.ctes, m.last, m.cols, m.notes, m.rank, m.key = [("final", sql)], "final", sqlx.select_columns(tree), notes, 1, key
 
     def _fill_gaps(self):
         """Columns that other models read from this model but its flow never produces
         (typically identity keys and SCD flags created by the old table DDL)."""
         for m in self.models:
-            m["gap_cols"] = []
-            need, have = self.required.get(m["name"], set()), m.get("cols")
+            m.gap_cols = []
+            need, have = self.required.get(m.name, set()), m.cols
             if not need or have is None:
                 continue
             missing = sorted(c for c in need if c.lower() not in {h.lower() for h in have})
-            key = m.get("key") or []
+            key = m.key
             for c in missing:
                 if re.search(r"(key|_sk|_id)$", c, flags=re.I) and key:
                     cast = " || '|' || ".join(f"cast({k} as varchar)" for k in key)
                     expr = sqlglot.transpile(f"md5({cast})", read="postgres", write=self.dialect)[0]
-                    m["gap_cols"].append(f"{expr} as {c}")
-                    m["notes"].append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
-                elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m["extras"]:
-                    m["gap_cols"].append(f"1 as {c}")
-                    m["notes"].append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
+                    m.gap_cols.append(f"{expr} as {c}")
+                    m.notes.append(f"column {c} is read by other models but never produced by the SSIS flow (identity column in the old table?): generated as a hash of {', '.join(key)}; old integer keys will not match")
+                elif re.search(r"^is_?current$", c, flags=re.I) and "scd" in m.extras:
+                    m.gap_cols.append(f"1 as {c}")
+                    m.notes.append(f"column {c} is read by other models: set to 1 because this model holds current rows only")
                 else:
-                    m["notes"].append(f"column {c} is read by other models but not produced here: add it by hand")
-                    m["rank"] = 2
-                m["rank"] = max(m["rank"], 1)
+                    m.notes.append(f"column {c} is read by other models but not produced here: add it by hand")
+                    m.rank = 2
+                m.rank = max(m.rank, 1)
 
     # ------------------------------------------------------------ writing
     def render_model(self, m):
         """The text of one model file."""
-        cfg = ", ".join(f"{k}={v!r}" for k, v in m["config"].items() if v)
-        head = [f"-- Generated by etl-modernizer from SSIS package {m['package']}, task \"{m['task']}\".",
-                f"-- Replaces the load of {m['table']}.", f"-- Status: {STATUS[m['rank']]}"]
-        head += [f"-- TODO {n}" for n in m["notes"]]
-        body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m["ctes"])
-        if m.get("final_cols"):
-            sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m["final_cols"]]
-            final = "select\n" + ind(",\n".join(sel + m["gap_cols"]))
+        cfg = ", ".join(f"{k}={v!r}" for k, v in m.config.items() if v)
+        head = [f"-- Generated by etl-modernizer from SSIS package {m.package}, task \"{m.task}\".",
+                f"-- Replaces the load of {m.table}.", f"-- Status: {STATUS[m.rank]}"]
+        head += [f"-- TODO {n}" for n in m.notes]
+        body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m.ctes)
+        if m.final_cols:
+            sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m.final_cols]
+            final = "select\n" + ind(",\n".join(sel + m.gap_cols))
         else:
-            final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
-        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n"
+            final = "select *" if not m.gap_cols else "select\n    *,\n" + ind(",\n".join(m.gap_cols))
+        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m.last}\n"
 
     def render_notes(self):
         """The text of MIGRATION_NOTES.md."""
         lines = ["# Migration notes", "", f"Target dialect: `{self.dialect}`. Every model is a draft: read the status and TODOs before trusting it.", ""]
-        for m in sorted(self.models, key=lambda x: -x["rank"]):
-            lines += [f"## {m['name']} ({STATUS[m['rank']]})", "", f"From `{m['package']}` / `{m['task']}`, replaces `{m['table']}`.", ""]
-            lines += [f"- {n}" for n in m["notes"]] or ["- no open points"]
+        for m in sorted(self.models, key=lambda x: -x.rank):
+            lines += [f"## {m.name} ({STATUS[m.rank]})", "", f"From `{m.package}` / `{m.task}`, replaces `{m.table}`.", ""]
+            lines += [f"- {n}" for n in m.notes] or ["- no open points"]
             lines.append("")
         if self.vars:
             lines += ["## dbt vars to set", "", "SSIS parameters became these vars. Each defaults to null until it is set (`--vars` or `dbt_project.yml`).", ""]
@@ -644,15 +665,15 @@ class Generator:
                 f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
             by_folder[f"staging/{sname}"].append({"name": name, "description": f"Staging model of source table {where}: one row per source row, no logic."})
         for m in self.models:
-            files[f"models/{m['folder']}/{m['name']}.sql"] = self.render_model(m)
+            files[f"models/{m.folder}/{m.name}.sql"] = self.render_model(m)
             cols = defaultdict(list)
-            for col, t in m["tests"]:
+            for col, t in m.tests:
                 if t not in cols[col]:
                     cols[col].append(t)
-            entry = {"name": m["name"], "description": f"Draft converted from SSIS package {m['package']}, task '{m['task']}'. Conversion status: {STATUS[m['rank']]}."}
+            entry = {"name": m.name, "description": f"Draft converted from SSIS package {m.package}, task '{m.task}'. Conversion status: {STATUS[m.rank]}."}
             if cols:
                 entry["columns"] = [{"name": c, "data_tests": ts} for c, ts in cols.items()]
-            by_folder[m["folder"]].append(entry)
+            by_folder[m.folder].append(entry)
         for folder, entries in by_folder.items():
             files[f"models/{folder}/_models.yml"] = yaml_dump({"version": 2, "models": entries})
         for model, scd in self.snapshots:

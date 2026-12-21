@@ -193,18 +193,18 @@ def infer_select_classes(select, catalog, known):
 
 def model_columns(m):
     """[(column, dtype)] to compare for a generated model, and how reliable that list is."""
-    if m.get("final_cols"):
-        return [(ext, m.get("col_types", {}).get(ext, "")) for _pipe, ext in m["final_cols"]], "from the destination's column mapping"
-    if m.get("cols"):
-        types = m.get("col_types", {})
-        typed = sum(1 for c in m["cols"] if types.get(c))
-        if typed == len(m["cols"]):
+    if m.final_cols:
+        return [(ext, m.col_types.get(ext, "")) for _pipe, ext in m.final_cols], "from the destination's column mapping"
+    if m.cols:
+        types = m.col_types
+        typed = sum(1 for c in m.cols if types.get(c))
+        if typed == len(m.cols):
             basis = f"from the select list; type known for all {typed} columns"
         elif typed:
-            basis = f"from the select list; type known for {typed} of {len(m['cols'])} columns, the others are compared on non-null count only"
+            basis = f"from the select list; type known for {typed} of {len(m.cols)} columns, the others are compared on non-null count only"
         else:
             basis = "from the select list; types unknown, so only non-null counts are compared"
-        return [(c, types.get(c, "")) for c in m["cols"]], basis
+        return [(c, types.get(c, "")) for c in m.cols], basis
     return [], "column list unknown: only the row count is compared"
 
 
@@ -215,30 +215,30 @@ def write(gen, project_dir, out_dir):
     (out_dir / "old").mkdir(parents=True, exist_ok=True)
     rows = []
     for m in gen.models:
-        if m["table"].startswith("files."):  # the old side is a file, not a table that can be queried
-            rows.append({"model": m["name"], "old_table": m["table"], "columns": 0, "basis": "exported file",
+        if m.table.startswith("files."):  # the old side is a file, not a table that can be queried
+            rows.append({"model": m.name, "old_table": m.table, "columns": 0, "basis": "exported file",
                          "caveats": "no query pair: compare the exported file with the model by hand"})
             continue
         cols, basis = model_columns(m)
-        head = f"-- Reconciliation for {m['name']} against {m['table']} (columns {basis}).\n"
-        (out_dir / "old" / f"{m['name']}.sql").write_text(
-            head + "-- Run on the old SQL Server and save the result as old/" + m["name"] + ".csv.\n" + old_query(m["table"], cols), encoding="utf-8")
+        head = f"-- Reconciliation for {m.name} against {m.table} (columns {basis}).\n"
+        (out_dir / "old" / f"{m.name}.sql").write_text(
+            head + "-- Run on the old SQL Server and save the result as old/" + m.name + ".csv.\n" + old_query(m.table, cols), encoding="utf-8")
         caveats = []
         try:
-            new_sql = new_query(m["name"], cols, gen.dialect)
+            new_sql = new_query(m.name, cols, gen.dialect)
         except Exception as e:  # one odd column name must not stop the whole assessment
-            new_sql = new_query(m["name"], [], gen.dialect)
+            new_sql = new_query(m.name, [], gen.dialect)
             caveats.append(f"new-side query has the row count only: its column checks could not be written ({type(e).__name__})")
-        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m['name']}.sql").write_text(
-            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m["name"] + ".csv.\n" + new_sql,
+        (project_dir / "analyses" / "reconciliation" / f"reconcile_{m.name}.sql").write_text(
+            head + "-- `dbt compile`, run the compiled SQL on the new platform and save the result as new/" + m.name + ".csv.\n" + new_sql,
             encoding="utf-8")
-        if m["rank"] == 2:
+        if m.rank == 2:
             caveats.append("model needs manual work: expect differences until its TODOs are resolved")
-        if m.get("gap_cols"):
+        if m.gap_cols:
             caveats.append("has generated key columns that will not match old identity values")
-        if m["config"].get("materialized") == "incremental":
+        if m.config.get("materialized") == "incremental":
             caveats.append("incremental: compare after a full refresh, or restrict both sides to the same load window")
-        rows.append({"model": m["name"], "old_table": m["table"], "columns": len(cols), "basis": basis, "caveats": "; ".join(caveats)})
+        rows.append({"model": m.name, "old_table": m.table, "columns": len(cols), "basis": basis, "caveats": "; ".join(caveats)})
     with open(out_dir / "models.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["model", "old_table", "columns", "basis", "caveats"], lineterminator="\n")
         w.writeheader()
