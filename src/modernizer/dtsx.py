@@ -391,6 +391,7 @@ class DataFlow:
     components: dict = field(default_factory=dict)  # ref -> Component
     edges: list = field(default_factory=list)  # (from_ref, output_name, to_ref)
     edge_inputs: dict = field(default_factory=dict)  # (from_ref, output_name, to_ref) -> name of the input it arrives on
+    dangling: list = field(default_factory=list)  # (start id, end id) of paths that name a component the data flow does not hold
 
     def upstream(self, ref):
         return [(a, o) for a, o, b in self.edges if b == ref]
@@ -564,9 +565,11 @@ def _dataflow(pipeline):
     for p in pipeline.findall("paths/path"):
         m1 = re.match(r"(.+)\.Outputs\[(.+)\]$", p.get("startId", ""))
         m2 = re.match(r"(.+)\.Inputs\[(.+)\]$", p.get("endId", ""))
-        if m1 and m2:
+        if m1 and m2 and m1.group(1) in df.components and m2.group(1) in df.components:
             df.edges.append((m1.group(1), m1.group(2), m2.group(1)))
             df.edge_inputs[(m1.group(1), m1.group(2), m2.group(1))] = m2.group(2)
+        else:  # kept, so that the assessment can score it: a path is never dropped silently
+            df.dangling.append((p.get("startId", ""), p.get("endId", "")))
     return df
 
 
@@ -768,7 +771,7 @@ def parse_folder(folder):
                     pass
         try:
             pkgs.append(parse_package(p, project[p.parent]))
-        except (ET.ParseError, ValueError, OSError) as e:
+        except (ET.ParseError, ValueError, OSError, RecursionError) as e:  # RecursionError: containers nested thousands deep
             pkgs.append(unreadable_package(p, f"{type(e).__name__}: {e}"))
     counts = {}
     for pkg in pkgs:

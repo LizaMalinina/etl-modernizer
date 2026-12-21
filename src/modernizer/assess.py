@@ -27,6 +27,7 @@ WEIGHTS = {
     "sort": (0.5, "dropped", "ordering is not needed in a warehouse model"),
     "sort_distinct": (2, "review", "sort that removes rows with duplicate sort values: becomes one row per key; which row is kept is not defined, as in SSIS"),
     "destination_unnamed": (3, "manual", "destination names no table (it writes through a SQL command or a variable): no model is generated for it"),
+    "dangling_path": (1, "manual", "a path of the data flow names a component or an output that is not in the package: the flow is incomplete"),
     "disabled": (0, "dropped", "disabled in the package: it does not run, so nothing is generated for it; enable or delete it before the migration"),
     "union": (1, "auto", ""),
     "merge_join": (3, "review", "join keys come from upstream sort order; confirm them"),
@@ -221,7 +222,8 @@ def model_name(table, taken):
     else:
         n = re.sub(r"^(stg|int)_", "", n)
         n, folder = ("int_export_" if cat == "files" else "int_") + n, "intermediate"
-    base, i = n, 2
+    base, i = sqlx.short_name(n), 2
+    n = base
     while n in taken:
         n, i = f"{base}_{i}", i + 1
     taken.add(n)
@@ -262,6 +264,8 @@ def assess(packages: list[Package], effort=None, procedures=None):
                     dyn = any(k.endswith(("[SqlCommand]", "[OpenRowset]")) for k in t.prop_expressions)
                     items.append(_item(pkg.name, t.name, t.name, "source_dynamic" if dyn else "expression_task",
                                        "set by expression at run time: " + ", ".join(sorted(t.prop_expressions))))
+                for start, end in df.dangling:
+                    items.append(_item(pkg.name, t.name, " ".join(f"{start} -> {end}".split())[:70], "dangling_path"))
                 for c in df.components.values():
                     key = component_key(c)
                     if c.kind == "file_destination" and not is_reject_path(df, c):

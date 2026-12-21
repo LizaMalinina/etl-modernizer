@@ -119,14 +119,14 @@ def test_diff_refuses_results_it_cannot_read(tmp_path, capsys):
     (tmp_path / "ok.csv").write_text("row_count,3\nAmount.sum,10.00\n", encoding="utf-8")
     with pytest.raises(SystemExit) as e:
         main(["reconcile-diff", str(tmp_path / "empty.csv"), str(tmp_path / "empty.csv")])
-    assert "no row_count" in str(e.value)
+    assert e.value.code == 2 and "no row_count" in capsys.readouterr().err
     (tmp_path / "semi.csv").write_text("check_name;check_value\nrow_count;3\nAmount.sum;10\n", encoding="utf-8")
     (tmp_path / "utf16.csv").write_text("row_count\t3\nAmount.sum\t10.0\n", encoding="utf-16")
     main(["reconcile-diff", str(tmp_path / "semi.csv"), str(tmp_path / "utf16.csv")])
     assert "0 difference(s)" in capsys.readouterr().out
     with pytest.raises(SystemExit) as e:
         main(["reconcile-diff", str(tmp_path / "ok.csv"), str(tmp_path / "ok.csv"), "--tolerance", "abc"])
-    assert "must be a number" in str(e.value)
+    assert e.value.code == 2 and "must be a number" in capsys.readouterr().err
 
 
 def test_tolerance_applies_to_sums_only():

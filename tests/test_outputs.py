@@ -85,8 +85,9 @@ def test_assess_command_writes_every_output(tmp_path, capsys):
     assert len(dump["packages"]) == 5 and len(dump["models"]) == 10 and "Sample estate" in (tmp_path / "report.html").read_text(encoding="utf-8")
     assert "5 packages" in out and "10 draft models" in out and "estimated effort:" in out
     assert (tmp_path / "lineage.mmd").read_text(encoding="utf-8").startswith("flowchart LR")
-    with pytest.raises(SystemExit, match="no .dtsx files"):
+    with pytest.raises(SystemExit) as stopped:
         main(["assess", str(tmp_path / "reconciliation"), "--out", str(tmp_path / "x")])
+    assert stopped.value.code == 2 and "no .dtsx files" in capsys.readouterr().err
 
 
 def test_crypto_command_writes_the_inventory(tmp_path, capsys):

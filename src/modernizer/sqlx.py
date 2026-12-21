@@ -1,6 +1,7 @@
 """SQL helpers: table ids, statement classification, identifier quoting and T-SQL transpiled with dbt refs."""
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import NamedTuple
 
@@ -15,6 +16,13 @@ def snake(s):
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
     s = re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_").lower()
     return s or "x"
+
+
+def short_name(name, limit=100):
+    """A model or file name that fits a file system: a long one is cut and ends in a hash of the whole name, so it stays unique."""
+    if len(name) <= limit:
+        return name
+    return f"{name[:limit - 9]}_{hashlib.sha1(name.encode('utf-8')).hexdigest()[:8]}"
 
 
 RESERVED = frozenset("""all alter and as asc between by case check column constraint create current_date current_time

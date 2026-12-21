@@ -84,6 +84,7 @@ class Flow:
         self.q, self.sqltype, self.placeholder, self.dialect = gen.q, gen.sqltype, gen.placeholder, gen.dialect
         self.ctes, self.notes, self.tests, self.extras = [], [], [], {}
         self.names, self.cols_of, self.rank, self.used = {}, {}, 0, set()
+        self.walking = set()  # the steps being built right now, to notice components that feed each other
         self.handlers = {"source": self.source, "file_source": self.file_source, "derived": self.derived, "lookup": self.lookup,
                          "split": self.split, "aggregate": self.aggregate, "convert": self.convert, "union": self.union, "sort": self.sort,
                          "merge_join": self.merge_join, "scd": self.dimension}
@@ -135,6 +136,16 @@ class Flow:
         key = (ref, out if c.kind in ("split", "aggregate") or redirect or failed_rows else None)
         if key in self.names:
             return self.names[key]
+        if key in self.walking:  # the path came back to a component it is still building: the flow is a loop
+            self.manual(f"'{c.name}' is fed by its own output through other components: a data flow cannot be a loop, the path is cut here")
+            return self.add(("loop", key), f"{c.name} loop", self.placeholder([], f"'{c.name}' is part of a loop of components"), None)
+        self.walking.add(key)
+        try:
+            return self._build(c, ref, out, key, failed_rows)
+        finally:
+            self.walking.discard(key)
+
+    def _build(self, c, ref, out, key, failed_rows):
         ups = [self.build(a, o) for a, o in self.df.upstream(ref)]
         prev = ups[0] if ups else None
         s = Step(c, ref, out, key, ups, prev, self.cols_of.get(prev), catalog_of(self.pkg.connections.get(c.connection)), component_key(c))
@@ -522,7 +533,7 @@ class Generator:
         s = self.sources.setdefault(sname, {"database": db, "schema": schema, "tables": set()})
         s["tables"].add(table)
         if (sname, table) not in self.staging:
-            base = f"stg_{sname}__{sqlx.snake(table)}"
+            base = sqlx.short_name(f"stg_{sname}__{sqlx.snake(table)}")
             name, i = base, 2
             while name in self.staging.values():
                 name, i = f"{base}_{i}", i + 1
@@ -604,7 +615,7 @@ class Generator:
                 for c in t.dataflow.components.values():
                     if c.kind == "file_destination" and is_reject_path(t.dataflow, c):
                         for a, o in t.dataflow.upstream(c.ref):
-                            base = "assert_no_" + sqlx.snake(f"{t.name} {o}")
+                            base = sqlx.short_name("assert_no_" + sqlx.snake(f"{t.name} {o}"))
                             name, i = base, 2
                             while name in {x[0] for x in self.tests}:  # two packages can share a task name
                                 name, i = f"{base}_{i}", i + 1

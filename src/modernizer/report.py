@@ -1,7 +1,8 @@
 """Render the assessment as one self-contained HTML page."""
 from __future__ import annotations
 
-from datetime import date
+import os
+from datetime import date, datetime, timezone
 
 from jinja2 import Template
 
@@ -116,10 +117,20 @@ NAMES = {"fabric": "Microsoft Fabric", "tsql": "SQL Server", "snowflake": "Snowf
          "bigquery": "BigQuery", "postgres": "PostgreSQL", "duckdb": "DuckDB"}
 
 
+def report_date():
+    """The date printed on the report: today, or the day of SOURCE_DATE_EPOCH when it is set.
+
+    The date is the only part of the output that does not follow from the input. Setting the
+    variable (seconds since 1970, the reproducible-builds convention) makes two runs identical.
+    """
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "")
+    return datetime.fromtimestamp(int(epoch), timezone.utc).date() if epoch.isdigit() else date.today()
+
+
 def render(result, gen, crypto_rows, dialect, title="SSIS migration assessment"):
     n_tests = sum(len(m.tests) for m in gen.models)
     return TEMPLATE.render(
-        title=title, today=date.today().isoformat(), dialect=NAMES.get(dialect, dialect), t=result["totals"], packages=result["packages"],
+        title=title, today=report_date().isoformat(), dialect=NAMES.get(dialect, dialect), t=result["totals"], packages=result["packages"],
         orchestrators=result["orchestrators"], hotspots=result["hotspots"], lineage=lineage_svg(result["edges"]),
         models=sorted(gen.models, key=lambda m: (m.folder, m.name)), n_sources=sum(len(s["tables"]) for s in gen.sources.values()),
         n_tests=n_tests, n_snapshots=len(gen.snapshots), n_singular=len(gen.tests), crypto=crypto_rows, effort=result["effort"])
