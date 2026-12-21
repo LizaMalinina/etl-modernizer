@@ -312,7 +312,11 @@ class Flow:
                                   "use = if the keys are never NULL")
         else:
             # the join condition is a TODO, so the model cannot be right as generated
-            self.manual(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
+            unfed = [name for name in (join.left, join.right) if name and name not in arrives]
+            if unfed:
+                self.manual(f"merge join '{c.name}': nothing is connected to its {' and '.join(unfed)} in the package: connect it, then fill in the join")
+            else:
+                self.manual(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
             on = "1 = 1 /* TODO join keys */"
         if sided and join.columns:
             made = [f"{'a' if side == 'left' else 'b'}.{self.q(source)}" + (f" as {self.q(name)}" if source != name else "") for name, side, source in join.columns]

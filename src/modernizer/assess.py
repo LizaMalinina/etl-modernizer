@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from . import procs, sqlx
 from .dtsx import Package
@@ -157,7 +158,18 @@ def upstream_components(df, ref, seen=None):
     return seen
 
 
-def _item(pkg, task, name, key, extra=""):
+class Item(TypedDict):
+    """One scored thing in a package: a task or a data flow component. Written to assessment.json as it is."""
+    package: str
+    task: str
+    item: str  # name of the task or component
+    kind: str  # a key of WEIGHTS
+    mode: str  # auto | review | manual | ingest | orchestration | dropped
+    points: float  # complexity points
+    note: str  # why it has that mode, and what was found in it
+
+
+def _item(pkg, task, name, key, extra="") -> Item:
     pts, mode, note = WEIGHTS[key]
     return {"package": pkg, "task": task, "item": name, "kind": key, "mode": mode, "points": pts,
             "note": "; ".join(x for x in (note, extra) if x)}

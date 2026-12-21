@@ -181,13 +181,20 @@ MERGE_JOIN_XML = r"""<component refId="P\F\Join" componentClassID="Microsoft.Mer
   </outputColumns></output></outputs></component>"""
 
 
-def merge_join_model(nulls="true", left_key='cachedSortKeyPosition="1"'):
+def merge_join_model(nulls="true", left_key='cachedSortKeyPosition="1"', left_connected=True):
     """A left merge join of orders and customers. The path from the right input is listed first in the package."""
     import xml.etree.ElementTree as ET
 
     from modernizer.dtsx import _component
     join = _component(ET.fromstring(MERGE_JOIN_XML.format(nulls=nulls, left_key=left_key)))
     join.ref = "Join"
+    if not left_connected:
+        return join, generated(
+            flow_component("Customers", "source", {"OpenRowset": "[stg].[Customers]"}, outs=[("CustomerID", {}), ("Name", {})]),
+            join,
+            flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactOrders]"}, ins=["OrderID"], col_map=[("OrderID", "OrderID", "i4")]),
+            edges=[("Customers", "Out", "Join"), ("Join", "Out", "Dest")],
+            edge_inputs={("Customers", "Out", "Join"): "Merge Join Right Input", ("Join", "Out", "Dest"): "In"})
     return join, generated(
         flow_component("Orders", "source", {"OpenRowset": "[stg].[Orders]"}, outs=[("OrderID", {}), ("CustomerID", {})]),
         flow_component("Customers", "source", {"OpenRowset": "[stg].[Customers]"}, outs=[("CustomerID", {}), ("Name", {})]),
@@ -248,6 +255,13 @@ def test_a_merge_join_whose_sort_keys_are_not_all_stated_stays_manual_work():
     sql = "\n".join(body for _name, body in model.ctes)
     assert "from orders as a\nleft join customers as b\n    on 1 = 1 /* TODO join keys */" in sql and "b.Name as CustomerName" in sql
     assert model.rank == 2 and any("must be filled in" in note for note in model.notes)
+
+
+def test_a_merge_join_with_an_input_that_nothing_feeds_says_which_one():
+    """Seen in a real package: an unfinished exercise with only the right input connected."""
+    _join, (_gen, model) = merge_join_model(left_connected=False)
+    assert model.rank == 2 and any("nothing is connected to its Merge Join Left Input" in note for note in model.notes)
+    assert "on 1 = 1 /* TODO join keys */" in "\n".join(body for _name, body in model.ctes)
 
 
 AGGREGATE_XML = r"""<component refId="P\F\Agg" componentClassID="Microsoft.Aggregate" name="Agg"><properties/>

@@ -37,6 +37,7 @@ Targets: `fabric`, `tsql`, `snowflake`, `databricks`, `bigquery`, `postgres`, `d
 | Lookup | join chosen from the package: inner join when unmatched rows are redirected, anti-join for the no-match output, left join plus a `relationships` test otherwise |
 | Derived column, conditional split, data conversion | select expressions and where clauses; SSIS expressions translated, flagged with a reason when not certain |
 | Aggregate, union all | group by, union all |
+| Merge join | join on the first sort key columns of the two inputs, as the package states them, with the output columns and the left and right side from the package; `is not distinct from` when the package matches NULL keys |
 | Slowly changing dimension | model plus dbt snapshot |
 | OLE DB destination | final select with the destination table's column names, from the destination's column mapping |
 | `INSERT ... SELECT`, `MERGE` in Execute SQL tasks | table or incremental model with a unique key |
@@ -64,7 +65,8 @@ Each of these is counted, scored and listed as manual work rather than dropped. 
   procedure's body (statements, cursors, loops, dynamic SQL) instead of a flat
   score; procedures are still not translated.
 - Loads that read and write the same table (a cycle in dbt terms), tables
-  loaded by several tasks, and merge joins, whose keys are not in the package.
+  loaded by several tasks, and merge joins whose package does not state the
+  sort keys of both inputs (the join condition is then left as a TODO).
 - Fuzzy Lookup, Term Extraction, Term Lookup, Data Mining Query, lookups
   against a cache connection.
 - Tables or queries supplied by a variable or a property expression at run time.
@@ -218,15 +220,18 @@ tables are empty.
 | Generator status | Models | Built, first run | Built, after fixes |
 |---|---|---|---|
 | AUTO | 6 | 6 of 10 | 6 of 6 |
-| REVIEW | 22 | 15 of 25 | 18 of 22 |
-| MANUAL WORK NEEDED | 83 | 62 of 69 | 70 of 83 |
-| All | 111 | 83 of 104 | 94 of 111 |
+| REVIEW | 22 | 15 of 25 | 20 of 22 |
+| MANUAL WORK NEEDED | 83 | 62 of 69 | 74 of 83 |
+| All | 111 | 83 of 104 | 100 of 111 |
 
 Model counts differ between the runs because exports became models and
-several models were reclassified. The four REVIEW models that do not build are
-skipped by dbt because a MANUAL model they depend on fails; none has an error
-of its own. The MANUAL failures are merge joins without keys, a flow without a
-source and a lookup on a column that the generator cannot trace.
+several models were reclassified. The two REVIEW models that do not build are
+skipped by dbt because a MANUAL model they depend on fails; neither has an
+error of its own. The MANUAL failures are a merge join with an input that
+nothing is connected to, a flow without a source and a lookup on a column that
+the generator cannot trace. Six more models build since merge joins are
+generated from the sort keys the package states; the same change put the left
+and right input of those joins the right way round.
 
 What the real packages exposed:
 
@@ -308,7 +313,7 @@ at pinned commits.
 ## Demo and tests
 
 ```
-pytest -q                  # 227 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q                  # 239 tests, including the real-package fixtures and a dbt build of their SQL
 pytest -q -m "not slow"    # the same without the dbt build: about a quarter of the time
 tools/run_demo.sh          # assess the sample estate, generate for DuckDB, build with dbt
 ```
