@@ -157,19 +157,47 @@ def test_a_merge_join_keeps_its_join_type_and_is_never_called_done():
     assert model["rank"] == 2 and any("join keys come from the upstream sort order" in note for note in model["notes"])
 
 
-def test_an_aggregate_becomes_a_group_by_with_the_right_functions():
-    aggregate = flow_component("Totals", "aggregate", outs=[
-        ("Region", {"AggregationType": "0", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[Region]}"}),
-        ("Total", {"AggregationType": "4", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[Amount]}"}),
-        ("Orders", {"AggregationType": "1", "AggregationColumnId": "#{Package\\Flow\\S.Outputs[Out].Columns[OrderID]}"})])
+AGGREGATE_XML = r"""<component refId="P\F\Agg" componentClassID="Microsoft.Aggregate" name="Agg"><properties/>
+  <inputs><input name="In"><inputColumns>
+    <inputColumn refId="P\F\Agg.Inputs[In].Columns[Region]" cachedName="Region" lineageId="P\F\S.Outputs[Out].Columns[Region]"/>
+    <inputColumn refId="P\F\Agg.Inputs[In].Columns[Amount]" cachedName="Amount" lineageId="P\F\S.Outputs[Out].Columns[Amount]"/>
+  </inputColumns></input></inputs>
+  <outputs><output name="Out"><outputColumns>
+    <outputColumn name="Region" dataType="wstr" length="20"><properties><property name="AggregationColumnId">#{P\F\Agg.Inputs[In].Columns[Region]}</property><property name="AggregationType">0</property></properties></outputColumn>
+    <outputColumn name="Total" dataType="numeric" precision="18" scale="2"><properties><property name="AggregationColumnId">#{P\F\Agg.Inputs[In].Columns[Amount]}</property><property name="AggregationType">4</property></properties></outputColumn>
+    <outputColumn name="Rows" dataType="i4"><properties><property name="AggregationColumnId">0</property><property name="AggregationType">2</property></properties></outputColumn>
+    <outputColumn name="Odd" dataType="i4"><properties><property name="AggregationColumnId">#{P\F\Agg.Inputs[In].Columns[Amount]}</property><property name="AggregationType">42</property></properties></outputColumn>
+  </outputColumns></output></outputs></component>"""
+
+
+def parsed_aggregate():
+    import xml.etree.ElementTree as ET
+
+    from modernizer.dtsx import _component
+    return _component(ET.fromstring(AGGREGATE_XML))
+
+
+def test_the_parser_states_what_an_aggregate_computes():
+    from modernizer.dtsx import Aggregation, ColumnType
+    aggregate = parsed_aggregate()
+    assert aggregate.aggregations == [
+        Aggregation("Out", "Region", "group by", "Region"), Aggregation("Out", "Total", "sum", "Amount"),
+        Aggregation("Out", "Rows", "count all", ""), Aggregation("Out", "Odd", "unknown (42)", "Amount")]
+    assert aggregate.stated_type("Out", "Total") == ColumnType("numeric", precision=18, scale=2)
+
+
+def test_an_aggregate_becomes_a_group_by_and_an_unknown_function_is_not_replaced_by_a_sum():
+    aggregate = parsed_aggregate()
+    aggregate.ref = aggregate.name = "Totals"
     model = mart_of(
-        flow_component("Sales", "source", {"OpenRowset": "[stg].[Sales]"}, outs=[("Region", {}), ("Amount", {}), ("OrderID", {})]),
+        flow_component("Sales", "source", {"OpenRowset": "[stg].[Sales]"}, outs=[("Region", {}), ("Amount", {})]),
         aggregate,
-        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactTotals]"}, ins=["Region", "Total", "Orders"],
-                       col_map=[("Region", "Region", "wstr"), ("Total", "Total", "numeric"), ("Orders", "Orders", "i4")]),
+        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactTotals]"}, ins=["Region", "Total", "Rows", "Odd"],
+                       col_map=[("Region", "Region", "wstr"), ("Total", "Total", "numeric"), ("Rows", "Rows", "i4"), ("Odd", "Odd", "i4")]),
         edges=[("Sales", "Out", "Totals"), ("Totals", "Out", "Dest")])
     sql = " ".join(" ".join(body.split()) for _name, body in model["ctes"])
-    assert "select Region, sum(Amount) as Total, count(OrderID) as Orders from sales group by Region" in sql
+    assert "select Region, sum(Amount) as Total, count(*) as Rows, null /* TODO aggregation unknown (42) of Amount */ as Odd from sales group by Region" in sql
+    assert model["rank"] == 2 and any("aggregation this tool does not know (unknown (42))" in note for note in model["notes"])
 
 
 def test_the_sample_estate_aggregate_is_generated(packages):
@@ -177,3 +205,47 @@ def test_the_sample_estate_aggregate_is_generated(packages):
     balance = next(m for m in gen.models if m["name"] == "fct_gl_balance")
     sql = " ".join(" ".join(body.split()) for _name, body in balance["ctes"])
     assert "sum(Amount) as Amount from apply_allocation_rules group by AccountCode, PeriodKey" in sql
+
+
+def test_the_parser_reads_length_precision_and_scale():
+    from modernizer.dtsx import ColumnType
+    real = Path(__file__).resolve().parent / "fixtures" / "real" / "ssis-2017-cookbook" / "Chapter06" / "Solution" / "SSISCookbook"
+    address = next(p for p in parse_folder(real) if p.name == "StgAddress")
+    convert = next(c for t in address.tasks if t.dataflow for c in t.dataflow.components.values() if c.kind == "convert")
+    output = convert.outputs[0].name
+    assert convert.stated_type(output, "City") == ColumnType("str", length=30) and convert.stated_type(output, "AddressLine1").length == 60
+    assert convert.stated_type(output, "no such column") is None
+
+
+@pytest.mark.parametrize("target, text, number", [("duckdb", "TEXT(30)", "DECIMAL(12, 3)"), ("fabric", "VARCHAR(30)", "DECIMAL(12, 3)")])
+def test_a_conversion_keeps_the_length_and_precision_the_package_states(target, text, number):
+    from modernizer.dtsx import ColumnType
+    link = "#{Package\\Flow\\S.Outputs[Out].Columns[%s]}"
+    convert = flow_component("Convert", "convert", outs=[("CityText", {"SourceInputColumnLineageID": link % "City"}), ("Price", {"SourceInputColumnLineageID": link % "Amount"}),
+                                                         ("Bare", {"SourceInputColumnLineageID": link % "Amount"})])
+    convert.outputs[0].columns[:] = [("CityText", "str", convert.outputs[0].columns[0][2]), ("Price", "numeric", convert.outputs[0].columns[1][2]),
+                                     ("Bare", "numeric", convert.outputs[0].columns[2][2])]
+    convert.out_types.update({("Out", "CityText"): ColumnType("str", length=30), ("Out", "Price"): ColumnType("numeric", precision=12, scale=3)})
+    flow = DataFlow(components={c.ref: c for c in (
+        flow_component("S", "source", {"OpenRowset": "[stg].[S]"}, outs=[("City", {}), ("Amount", {})]), convert,
+        flow_component("Dest", "destination", {"OpenRowset": "[dw].[FactT]"}, ins=["CityText", "Price", "Bare"],
+                       col_map=[("CityText", "CityText", "str"), ("Price", "Price", "numeric"), ("Bare", "Bare", "numeric")]))},
+        edges=[("S", "Out", "Convert"), ("Convert", "Out", "Dest")])
+    packages = [Package("P", "p.dtsx", {"DWH": Connection("DWH", "OLEDB", "Initial Catalog=DWH;")}, [Task("t", "Flow", "dataflow", "", dataflow=flow)], [])]
+    model = next(m for m in Generator(packages, assess(packages), target).run().models if m["folder"] == "marts")
+    sql = "\n".join(body for _name, body in model["ctes"])
+    assert f"cast(City as {text}) as CityText" in sql and f"cast(Amount as {number}) as Price" in sql
+    assert "cast(Amount as DECIMAL(18, 4)) as Bare" in sql  # no precision stated: the default shape, as before
+
+
+def test_the_project_can_be_rendered_without_a_disk(packages, tmp_path):
+    gen = Generator(packages, assess(packages), "duckdb").run()
+    files = gen.render()
+    assert {"dbt_project.yml", "MIGRATION_NOTES.md", "models/staging/_sources.yml"} <= set(files)
+    assert sum(path.endswith(".sql") and path.startswith("models/") for path in files) == len(gen.models) + len(gen.staging)
+    model = next(m for m in gen.models if m["name"] == "fct_gl_balance")
+    assert files["models/marts/fct_gl_balance.sql"] == gen.render_model(model) and "-- Status: " in gen.render_model(model)
+    assert files == gen.render()  # rendering changes nothing
+    gen.write(tmp_path)
+    on_disk = {p.relative_to(tmp_path).as_posix(): p.read_bytes().decode("utf-8") for p in tmp_path.rglob("*") if p.is_file()}
+    assert {path: text.replace("\r\n", "\n") for path, text in on_disk.items()} == files  # write adds nothing and leaves nothing out

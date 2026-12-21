@@ -10,11 +10,12 @@ import sqlglot
 import yaml
 from sqlglot import exp
 
-from . import reconcile, sqlx, standin
+from . import reconcile, sqlx, ssisexpr, standin
 from .dtsx import lookup_no_match
 from .assess import catalog_of, comp_tables, component_key, is_reject_path, WEIGHTS
 
-AGG = {"1": "count({c})", "2": "count(*)", "3": "count(distinct {c})", "4": "sum({c})", "5": "avg({c})", "6": "min({c})", "7": "max({c})"}
+AGG = {"count": "count({c})", "count all": "count(*)", "count distinct": "count(distinct {c})", "sum": "sum({c})", "avg": "avg({c})",
+       "min": "min({c})", "max": "max({c})"}  # dtsx.Aggregation.function -> SQL
 DTYPES = {"i1": "smallint", "i2": "smallint", "i4": "int", "i8": "bigint", "r4": "float", "r8": "float", "numeric": "numeric(18,4)",
           "cy": "numeric(19,4)", "bool": "boolean", "dbDate": "date", "dbTimeStamp": "timestamp", "date": "timestamp"}
 RANK = {"auto": 0, "dropped": 0, "ingest": 1, "orchestration": 1, "review": 1, "manual": 2}
@@ -53,9 +54,19 @@ class Generator:
             return name
         return exp.to_identifier(name or "", quoted=True).sql(dialect=self.dialect)
 
-    def sqltype(self, ssis_type):
-        """Target-dialect type for an SSIS column type; text when the type is unknown."""
-        return sqlx.render_type(DTYPES.get(ssis_type, "varchar"), self.dialect)
+    def sqltype(self, ssis_type, stated=None):
+        """Target-dialect type for an SSIS column type; text when the type is unknown.
+
+        stated: the column's full type from the package (dtsx.ColumnType). Its length, precision
+        and scale are used; without it a number gets the widest common shape and text no length.
+        """
+        generic = DTYPES.get(ssis_type, "varchar")
+        if stated is not None and stated.code == ssis_type:
+            if ssis_type == "numeric" and stated.precision:
+                generic = f"numeric({stated.precision},{stated.scale})"
+            elif ssis_type in ("str", "wstr") and stated.length:
+                generic = f"varchar({stated.length})"
+        return sqlx.render_type(generic, self.dialect)
 
     def placeholder(self, cols, comment):
         """A CTE body with the right column names and types and no rows."""
@@ -208,7 +219,7 @@ class Generator:
                 exprs, new, replaced = [], [], {}
 
                 def tr(name, raw):
-                    s, ok, why = sqlx.translate_expr_ex(raw, self.dialect)
+                    s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
                     if not ok:
                         notes.append(f"expression for {name} needs review ({'; '.join(why)}): {raw}")
                         rank[0] = 2
@@ -285,7 +296,7 @@ class Generator:
                 for o in c.outputs:
                     raw = o.props.get("FriendlyExpression") or o.props.get("Expression")
                     if raw:
-                        s, ok, why = sqlx.translate_expr_ex(raw, self.dialect)
+                        s, ok, why = ssisexpr.translate_expr_ex(raw, self.dialect)
                         if not ok:
                             rank[0] = 2
                             notes.append(f"split condition '{o.name}' needs review ({'; '.join(why)}): {raw}")
@@ -295,15 +306,16 @@ class Generator:
                 return add(key, f"{c.name} {out or ''}", f"select *\nfrom {prev}\nwhere {where}", pcols)
             if c.kind == "aggregate":
                 groups, aggs = [], []
-                for o in c.outputs:
-                    for name, _dt, p in o.columns:
-                        m = re.search(r"Columns\[(.+?)\]\}?$", p.get("AggregationColumnId", ""))
-                        src = m.group(1) if m else name
-                        t = str(p.get("AggregationType", "0"))
-                        if t == "0":
-                            groups.append((src, name))
-                        else:
-                            aggs.append((AGG.get(t, "sum({c})").format(c=self.q(src)), name))
+                for agg in c.aggregations:
+                    source = agg.source or agg.column
+                    if agg.function == "group by":
+                        groups.append((source, agg.column))
+                    elif agg.function in AGG:
+                        aggs.append((AGG[agg.function].format(c=self.q(source)), agg.column))
+                    else:  # a function this tool does not know: say so, do not put a sum in its place
+                        aggs.append((f"null /* TODO aggregation {agg.function} of {source} */", agg.column))
+                        notes.append(f"aggregate '{c.name}': column {agg.column} uses an aggregation this tool does not know ({agg.function})")
+                        rank[0] = 2
                 sel = [f"{self.q(s)} as {self.q(n)}" if s != n else self.q(s) for s, n in groups] + [f"{a} as {self.q(n)}" for a, n in aggs]
                 sql = "select\n" + ind(",\n".join(sel)) + f"\nfrom {prev}" + ("\ngroup by " + ", ".join(self.q(s) for s, _ in groups) if groups else "")
                 return add(key, c.name, sql, [n for _s, n in groups] + [n for _a, n in aggs])
@@ -312,12 +324,12 @@ class Generator:
                 for o in c.outputs:
                     for name, dt, p in o.columns:
                         m = re.search(r"Columns\[(.+?)\]\}?$", p.get("SourceInputColumnLineageID", ""))
-                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt)}) as {self.q(name)}")
+                        ex.append(f"cast({self.q(m.group(1) if m else name)} as {self.sqltype(dt, c.stated_type(o.name, name))}) as {self.q(name)}")
                         new.append(name)
                 return add(key, c.name, "select\n    *,\n" + ind(",\n".join(ex)) + f"\nfrom {prev}", (pcols + new) if pcols else None)
             if c.kind == "union":
                 # Union All maps each input's columns to its output columns by name; unmapped ones are NULL
-                out_cols = [(nm, dt) for o in c.outputs for nm, dt, _p in o.columns]
+                out_cols = [(nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns]
                 branches, mapped_all = [], bool(out_cols)
                 for (a, o), u in zip(df.upstream(ref), ups):
                     mapping = {}
@@ -327,12 +339,12 @@ class Generator:
                             mapping[hit.group(1)] = nm
                     if out_cols and mapping:
                         sel = [(self.q(mapping[nm]) if mapping[nm] == nm else f"{self.q(mapping[nm])} as {self.q(nm)}") if nm in mapping
-                               else f"cast(null as {self.sqltype(dt)}) as {self.q(nm)}" for nm, dt in out_cols]
+                               else f"cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in out_cols]
                         branches.append("select\n" + ind(",\n".join(sel)) + f"\nfrom {u}")
                     else:
                         mapped_all = False
                         branches.append(f"select * from {u}")
-                return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt in out_cols] if mapped_all else pcols)
+                return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt, _stated in out_cols] if mapped_all else pcols)
             if c.kind == "merge_join":
                 jt = {"0": "full outer", "1": "left", "2": "inner"}.get(str(c.props.get("JoinType", "2")), "inner")
                 notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
@@ -356,12 +368,12 @@ class Generator:
             notes.append(f"'{c.name}' ({c.kind.replace('_', ' ')}{f', {n} lines' if n else ''}) could not be converted: rows pass through unchanged until its logic is ported")
             # columns the component adds are declared in the package: emit them as typed nulls so later steps still compile
             have = {x.lower() for x in pcols or []}
-            added = list(dict.fromkeys((nm, dt) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
-            extra = "".join(f",\n    cast(null as {self.sqltype(dt)}) as {self.q(nm)}" for nm, dt in added)
+            added = list(dict.fromkeys((nm, dt, c.stated_type(o.name, nm)) for o in c.outputs for nm, dt, _p in o.columns if nm and nm.lower() not in have))
+            extra = "".join(f",\n    cast(null as {self.sqltype(dt, stated)}) as {self.q(nm)}" for nm, dt, stated in added)
             if added:
-                notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt in added)}: emitted as nulls")
+                notes.append(f"'{c.name}' adds column(s) {', '.join(nm for nm, _dt, _stated in added)}: emitted as nulls")
             return add(key, c.name, f"-- TODO port '{c.name}' by hand; rows currently pass through unchanged\nselect\n    *{extra}\nfrom {prev}",
-                       (pcols + [nm for nm, _dt in added]) if pcols else None)
+                       (pcols + [nm for nm, _dt, _stated in added]) if pcols else None)
 
         last = build(end_ref, end_out)
         return ctes, last, cols_of.get(last), notes, tests, rank[0], extras
@@ -568,78 +580,22 @@ class Generator:
                 m["rank"] = max(m["rank"], 1)
 
     # ------------------------------------------------------------ writing
-    def write(self, out):
-        out = Path(out)
-        (out / "models").mkdir(parents=True, exist_ok=True)
-        yaml_dump = lambda d: yaml.safe_dump(d, sort_keys=False, width=120, allow_unicode=True)
-        (out / "dbt_project.yml").write_text(encoding="utf-8", data=yaml_dump({
-            "name": "modernized", "version": "0.1.0", "config-version": 2, "profile": "modernized",
-            "model-paths": ["models"], "snapshot-paths": ["snapshots"], "test-paths": ["tests"],
-            "flags": {"send_anonymous_usage_stats": False},
-            # vars are not declared here: every use has the default 'null', so the project compiles before they are set
-            "vars": {},
-            "models": {"modernized": {"staging": {"+materialized": "view"}, "intermediate": {"+materialized": "table"}, "marts": {"+materialized": "table"}}},
-        }))
-        srcs = []
-        for name, s in sorted(self.sources.items()):
-            d = {"name": name}
-            if s["database"]:
-                d["database"] = s["database"]
-            d["schema"] = s["schema"]
-            d["tables"] = [{"name": t} for t in sorted(s["tables"])]
-            srcs.append(d)
-        (out / "models" / "staging").mkdir(parents=True, exist_ok=True)
-        (out / "models" / "staging" / "_sources.yml").write_text(encoding="utf-8", data=yaml_dump({"version": 2, "sources": srcs}))
-        by_folder = defaultdict(list)
-        # one thin staging model per source table: the only place a source is read
-        for (sname, table), name in sorted(self.staging.items(), key=lambda kv: kv[1]):
-            folder = out / "models" / "staging" / sname
-            folder.mkdir(parents=True, exist_ok=True)
-            where = ".".join(x for x in (self.sources[sname]["database"], self.sources[sname]["schema"], table) if x)
-            (folder / f"{name}.sql").write_text(encoding="utf-8", data=
-                f"-- Generated by etl-modernizer: staging model of source table {where}.\n"
-                "-- Rename and type its columns here. Joins, filters and business rules belong in intermediate models.\n\n"
-                f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
-            by_folder[f"staging/{sname}"].append({"name": name, "description": f"Staging model of source table {where}: one row per source row, no logic."})
-        for m in self.models:
-            folder = out / "models" / m["folder"]
-            folder.mkdir(parents=True, exist_ok=True)
-            cfg = ", ".join(f"{k}={v!r}" for k, v in m["config"].items() if v)
-            head = [f"-- Generated by etl-modernizer from SSIS package {m['package']}, task \"{m['task']}\".",
-                    f"-- Replaces the load of {m['table']}.", f"-- Status: {STATUS[m['rank']]}"]
-            head += [f"-- TODO {n}" for n in m["notes"]]
-            body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m["ctes"])
-            if m.get("final_cols"):
-                sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m["final_cols"]]
-                final = "select\n" + ind(",\n".join(sel + m["gap_cols"]))
-            else:
-                final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
-            (folder / f"{m['name']}.sql").write_text(encoding="utf-8", data="{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n")
-            cols = defaultdict(list)
-            for col, t in m["tests"]:
-                if t not in cols[col]:
-                    cols[col].append(t)
-            entry = {"name": m["name"], "description": f"Draft converted from SSIS package {m['package']}, task '{m['task']}'. Conversion status: {STATUS[m['rank']]}."}
-            if cols:
-                entry["columns"] = [{"name": c, "data_tests": ts} for c, ts in cols.items()]
-            by_folder[m["folder"]].append(entry)
-        for folder, entries in by_folder.items():
-            (out / "models" / folder / "_models.yml").write_text(encoding="utf-8", data=yaml_dump({"version": 2, "models": entries}))
-        if self.snapshots:
-            (out / "snapshots").mkdir(exist_ok=True)
-        for model, scd in self.snapshots:
-            check = scd["type2"] or "all"
-            (out / "snapshots" / f"{model}_snapshot.sql").write_text(encoding="utf-8", data=
-                f"{{% snapshot {model}_snapshot %}}\n{{{{ config(target_schema='snapshots', unique_key={scd['key'][0]!r}, strategy='check', check_cols={check!r}) }}}}\n\n"
-                f"-- Type 2 history for {model}. SSIS tracked history on: {', '.join(scd['type2']) or 'n/a'}; overwrote: {', '.join(scd['type1']) or 'n/a'}.\n"
-                f"select * from {{{{ ref('{model}') }}}}\n\n{{% endsnapshot %}}\n")
-        if self.tests:
-            (out / "tests").mkdir(exist_ok=True)
-        for name, pkg, task, comp, ctes, last in self.tests:
-            body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in ctes)
-            (out / "tests" / f"{name}.sql").write_text(encoding="utf-8", data=
-                "{{ config(severity='warn') }}\n\n" + f"-- SSIS package {pkg}, task \"{task}\" wrote these rows to the file destination '{comp}'.\n"
-                "-- In dbt they surface as a warning instead of a file nobody reads.\n\n" + body + f"\n\nselect *\nfrom {last}\n")
+    def render_model(self, m):
+        """The text of one model file."""
+        cfg = ", ".join(f"{k}={v!r}" for k, v in m["config"].items() if v)
+        head = [f"-- Generated by etl-modernizer from SSIS package {m['package']}, task \"{m['task']}\".",
+                f"-- Replaces the load of {m['table']}.", f"-- Status: {STATUS[m['rank']]}"]
+        head += [f"-- TODO {n}" for n in m["notes"]]
+        body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in m["ctes"])
+        if m.get("final_cols"):
+            sel = [self.q(p) if p == e else f"{self.q(p)} as {self.q(e)}" for p, e in m["final_cols"]]
+            final = "select\n" + ind(",\n".join(sel + m["gap_cols"]))
+        else:
+            final = "select *" if not m["gap_cols"] else "select\n    *,\n" + ind(",\n".join(m["gap_cols"]))
+        return "{{ config(" + cfg + ") }}\n\n" + "\n".join(head) + "\n\n" + body + f"\n\n{final}\nfrom {m['last']}\n"
+
+    def render_notes(self):
+        """The text of MIGRATION_NOTES.md."""
         lines = ["# Migration notes", "", f"Target dialect: `{self.dialect}`. Every model is a draft: read the status and TODOs before trusting it.", ""]
         for m in sorted(self.models, key=lambda x: -x["rank"]):
             lines += [f"## {m['name']} ({STATUS[m['rank']]})", "", f"From `{m['package']}` / `{m['task']}`, replaces `{m['table']}`.", ""]
@@ -651,5 +607,71 @@ class Generator:
         outside = [i for i in self.result["items"] if i["mode"] in ("manual", "ingest", "orchestration") and not i["kind"].startswith(("script_component", "oledb"))]
         lines += ["## Work that does not become a dbt model", ""]
         lines += [f"- `{i['package']}` / `{i['task']}`: {i['note']}" for i in outside]
-        (out / "MIGRATION_NOTES.md").write_text(encoding="utf-8", data="\n".join(lines) + "\n")
+        return "\n".join(lines) + "\n"
+
+    def render(self):
+        """Every file of the generated project: {path relative to the project, with forward slashes: text}."""
+        def yaml_dump(data):
+            return yaml.safe_dump(data, sort_keys=False, width=120, allow_unicode=True)
+
+        files = {"dbt_project.yml": yaml_dump({
+            "name": "modernized", "version": "0.1.0", "config-version": 2, "profile": "modernized",
+            "model-paths": ["models"], "snapshot-paths": ["snapshots"], "test-paths": ["tests"],
+            "flags": {"send_anonymous_usage_stats": False},
+            # vars are not declared here: every use has the default 'null', so the project compiles before they are set
+            "vars": {},
+            "models": {"modernized": {"staging": {"+materialized": "view"}, "intermediate": {"+materialized": "table"}, "marts": {"+materialized": "table"}}},
+        })}
+        srcs = []
+        for name, s in sorted(self.sources.items()):
+            d = {"name": name}
+            if s["database"]:
+                d["database"] = s["database"]
+            d["schema"] = s["schema"]
+            d["tables"] = [{"name": t} for t in sorted(s["tables"])]
+            srcs.append(d)
+        files["models/staging/_sources.yml"] = yaml_dump({"version": 2, "sources": srcs})
+        by_folder = defaultdict(list)
+        # one thin staging model per source table: the only place a source is read
+        for (sname, table), name in sorted(self.staging.items(), key=lambda kv: kv[1]):
+            where = ".".join(x for x in (self.sources[sname]["database"], self.sources[sname]["schema"], table) if x)
+            files[f"models/staging/{sname}/{name}.sql"] = (
+                f"-- Generated by etl-modernizer: staging model of source table {where}.\n"
+                "-- Rename and type its columns here. Joins, filters and business rules belong in intermediate models.\n\n"
+                f"select *\nfrom {{{{ source('{sname}', '{table}') }}}}\n")
+            by_folder[f"staging/{sname}"].append({"name": name, "description": f"Staging model of source table {where}: one row per source row, no logic."})
+        for m in self.models:
+            files[f"models/{m['folder']}/{m['name']}.sql"] = self.render_model(m)
+            cols = defaultdict(list)
+            for col, t in m["tests"]:
+                if t not in cols[col]:
+                    cols[col].append(t)
+            entry = {"name": m["name"], "description": f"Draft converted from SSIS package {m['package']}, task '{m['task']}'. Conversion status: {STATUS[m['rank']]}."}
+            if cols:
+                entry["columns"] = [{"name": c, "data_tests": ts} for c, ts in cols.items()]
+            by_folder[m["folder"]].append(entry)
+        for folder, entries in by_folder.items():
+            files[f"models/{folder}/_models.yml"] = yaml_dump({"version": 2, "models": entries})
+        for model, scd in self.snapshots:
+            check = scd["type2"] or "all"
+            files[f"snapshots/{model}_snapshot.sql"] = (
+                f"{{% snapshot {model}_snapshot %}}\n{{{{ config(target_schema='snapshots', unique_key={scd['key'][0]!r}, strategy='check', check_cols={check!r}) }}}}\n\n"
+                f"-- Type 2 history for {model}. SSIS tracked history on: {', '.join(scd['type2']) or 'n/a'}; overwrote: {', '.join(scd['type1']) or 'n/a'}.\n"
+                f"select * from {{{{ ref('{model}') }}}}\n\n{{% endsnapshot %}}\n")
+        for name, pkg, task, comp, ctes, last in self.tests:
+            body = "with " + ",\n\n".join(f"{n} as (\n{ind(sql)}\n)" for n, sql in ctes)
+            files[f"tests/{name}.sql"] = (
+                "{{ config(severity='warn') }}\n\n" + f"-- SSIS package {pkg}, task \"{task}\" wrote these rows to the file destination '{comp}'.\n"
+                "-- In dbt they surface as a warning instead of a file nobody reads.\n\n" + body + f"\n\nselect *\nfrom {last}\n")
+        files["MIGRATION_NOTES.md"] = self.render_notes()
+        return files
+
+    def write(self, out):
+        """Write the generated project to a folder. All text comes from render()."""
+        out = Path(out)
+        (out / "models").mkdir(parents=True, exist_ok=True)
+        for path, text in self.render().items():
+            target = out / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
         return out

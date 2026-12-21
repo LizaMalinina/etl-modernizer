@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from modernizer import crypto, sqlx
+from modernizer import crypto, ssisexpr
 from modernizer.assess import assess
 from modernizer.dbtgen import Generator
 from modernizer.dtsx import parse_folder
@@ -91,12 +91,12 @@ def test_gap_columns_detected(estate):
     ('(DT_WSTR,10)Code + "-X"', "cast(Code as varchar(10)) || '-X'"),
 ])
 def test_ssis_expressions(expr, expected):
-    sql, ok = sqlx.ssis_expr(expr)
+    sql, ok = ssisexpr.ssis_expr(expr)
     assert ok and sql == expected
 
 
 def test_unknown_expression_is_flagged_not_guessed():
-    _, ok = sqlx.ssis_expr('TOKEN(@[User::Path], "\\\\", 2)')
+    _, ok = ssisexpr.ssis_expr('TOKEN(@[User::Path], "\\\\", 2)')
     assert not ok
 
 

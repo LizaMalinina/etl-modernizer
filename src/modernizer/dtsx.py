@@ -122,6 +122,29 @@ class Output:
     disposition: str = ""  # errorRowDisposition: FailComponent | IgnoreFailure | RedirectRow
 
 
+@dataclass(frozen=True)
+class ColumnType:
+    """The type of a pipeline column as the package states it."""
+    code: str  # SSIS type code: i4, str, wstr, numeric, dbTimeStamp, ...
+    length: int = 0  # characters, for str and wstr
+    precision: int = 0  # digits, for numeric
+    scale: int = 0
+
+
+# AggregationType of an Aggregate output column. Only "group by" and "sum" occur in the packages this
+# tool was tested on; the other codes follow the order of the list in the SSIS designer.
+AGGREGATE_FUNCTIONS = {"0": "group by", "1": "count", "2": "count all", "3": "count distinct", "4": "sum", "5": "avg", "6": "min", "7": "max"}
+
+
+@dataclass(frozen=True)
+class Aggregation:
+    """One output column of an Aggregate component."""
+    output: str
+    column: str  # name of the output column
+    function: str  # a value of AGGREGATE_FUNCTIONS, or "unknown (<code>)"
+    source: str  # name of the input column it reads; "" when it reads none
+
+
 @dataclass
 class Component:
     ref: str
@@ -141,6 +164,12 @@ class Component:
     out_ids: dict = field(default_factory=dict)  # output column refId -> (output name, column name, external column name or "")
     in_lineage: list = field(default_factory=list)  # [(input column refId, column name, lineageId, props + usageType, externalColumn)]
     dynamic: str = ""  # why the table or query is only known at run time, if so
+    out_types: dict = field(default_factory=dict)  # (output name, column name) -> ColumnType
+    aggregations: list = field(default_factory=list)  # [Aggregation], for an Aggregate component
+
+    def stated_type(self, output, column):
+        """The full type of an output column, or None when the package does not state it."""
+        return self.out_types.get((output, column))
 
 
 @dataclass
@@ -242,6 +271,11 @@ def task_kind(etype):
     return "other"
 
 
+def _whole(text):
+    """An attribute that holds a whole number; 0 when it is absent or not a number."""
+    return int(text) if (text or "").isdigit() else 0
+
+
 def _component(el):
     cls = el.get("componentClassID", "")
     props = _props(el)
@@ -267,10 +301,13 @@ def _component(el):
             col_map.append((ic.get("cachedName") or ic.get("name") or "", target[0], target[1]))
     in_types = {ic.get("cachedName") or ic.get("name") or "": ic.get("cachedDataType") for ic in el.findall("inputs/input/inputColumns/inputColumn") if ic.get("cachedDataType")}
     inputs = {i.get("name"): [(ic.get("cachedName") or ic.get("name") or "", _props(ic)) for ic in i.findall("inputColumns/inputColumn")] for i in el.findall("inputs/input")}
-    out_ids = {}
+    out_ids, out_types = {}, {}
     for o in el.findall("outputs/output"):
         if o.get("isErrorOut") == "true":
             continue
+        for oc in o.findall("outputColumns/outputColumn"):
+            if oc.get("dataType"):
+                out_types[(o.get("name"), oc.get("name"))] = ColumnType(oc.get("dataType"), *(_whole(oc.get(a)) for a in ("length", "precision", "scale")))
         external = {x.get("refId"): x.get("name") for x in o.findall("externalMetadataColumns/externalMetadataColumn")}
         for oc in o.findall("outputColumns/outputColumn"):
             out_ids[oc.get("lineageId") or oc.get("refId")] = (o.get("name"), oc.get("name"), external.get(oc.get("externalMetadataColumnId"), ""))
@@ -280,8 +317,18 @@ def _component(el):
         facts["usageType"] = ic.get("usageType") or ""  # readWrite: the component may change the column in place
         facts["externalColumn"] = ext.get(ic.get("externalMetadataColumnId"), ("",))[0]  # the table column it is written to
         in_lineage.append((ic.get("refId") or "", ic.get("cachedName") or ic.get("name") or "", ic.get("lineageId") or "", facts))
+    aggregations = []
+    if kind == "aggregate":
+        input_names = {ref: name for ref, name, _lid, _facts in in_lineage}
+        for o in outputs:
+            for name, _dt, facts in o.columns:
+                link = facts.get("AggregationColumnId", "").strip("#{}")
+                by_position = re.search(r"Columns\[(.+?)\]$", link)  # the id ends in the input column's name
+                source = input_names.get(link) or (by_position.group(1) if by_position else "")
+                code = str(facts.get("AggregationType", "0"))
+                aggregations.append(Aggregation(o.name, name, AGGREGATE_FUNCTIONS.get(code, f"unknown ({code})"), source))
     return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
-                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage)
+                     in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage, out_types=out_types, aggregations=aggregations)
 
 
 def _dataflow(pipeline):

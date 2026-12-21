@@ -8,7 +8,7 @@ output sides.
 | Input adapter | Reads SSIS `.dtsx` and `.conmgr` files into plain dataclasses (`Package`, `Task`, `DataFlow`, `Component`) | `dtsx.py` |
 | Input adapter | Reads stored procedure source into inventories | `procs.py` |
 | Core | Scores every item, derives lineage, dependencies and migration waves | `assess.py` |
-| Core | Turns a data flow into ordered relational steps; translates T-SQL and SSIS expressions | `dbtgen.py` (`build_flow`), `sqlx.py` |
+| Core | Turns a data flow into ordered relational steps; translates T-SQL and SSIS expressions | `dbtgen.py` (`build_flow`), `sqlx.py`, `ssisexpr.py` |
 | Output adapter | Writes the dbt project | `dbtgen.py` (`write`) |
 | Output adapter | Writes reconciliation queries and the runbook | `reconcile.py` |
 | Output adapter | Creates stand-in source tables | `standin.py` |
@@ -23,16 +23,15 @@ input adapter. Today it would need more, because the boundary is not clean.
 
 These were counted by an independent review, not estimated.
 
-- **SSIS property names are read outside the parser 35 times** (17 in
-  `dbtgen.py`, 12 in `assess.py`, 6 in `standin.py`): `SqlCommand`,
+- **SSIS property names are still read outside the parser**: `SqlCommand`,
   `OpenRowset`, `JoinToReferenceColumn`, `CopyFromReferenceColumn`,
-  `AggregationType`, `JoinType`, `ColumnType` and the lineage-id pattern. The
-  parser already normalises some facts (`lookup_no_match`, access modes, column
-  mappings, input types); lookups, aggregates and conversions should follow.
+  `JoinType`, `ColumnType` and the lineage-id pattern. The parser normalises
+  `lookup_no_match`, access modes, column mappings, input types, the full type
+  of output columns (`ColumnType`) and what an aggregate computes
+  (`Aggregation`); lookups, merge joins and slowly changing dimensions should
+  follow.
 - **Records are untyped.** Assessment items and generated models are
   dictionaries that several modules read and change.
-- **Rendering and writing are one step.** `Generator.write` builds the text of
-  every file and writes it, so the text cannot be tested without a disk.
 - **Long functions.** `build_flow` is about 230 lines, `assess` about 160.
 
 ## Refactors, smallest first
@@ -43,10 +42,13 @@ Tracked as issues.
    `sqlx.table_id` the one place it is built from a name in SQL, so a catalog
    written in a query is kept and a catalog may contain dots. Ids are still
    passed around as strings (they are dictionary keys and report text).
-2. Typed facts from the parser (`LookupSpec`, `AggregateSpec`, what a component
-   reads and writes), so that nothing outside `dtsx.py` reads a property name.
-3. A `Model` dataclass and a `render_model()` that returns text.
-4. The SSIS expression parser in its own module.
+2. Partly done: the parser states the full type of every output column
+   (`dtsx.ColumnType`) and what an aggregate computes (`dtsx.Aggregation`).
+   Still to do: lookups (`LookupSpec`), merge joins and slowly changing
+   dimensions, so that nothing outside `dtsx.py` reads a property name.
+3. Half done: `Generator.render()` returns every file as text and `write()`
+   only writes it. Models are still dictionaries; a `Model` dataclass is open.
+4. Done: the SSIS expression parser is its own module, `ssisexpr.py`.
 5. Later: one handler per component kind instead of one long function.
 
 ## What already follows the pattern

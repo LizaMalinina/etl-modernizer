@@ -19,7 +19,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-from modernizer import sqlx
+from modernizer import ssisexpr
 from modernizer.assess import assess
 from modernizer.dbtgen import Generator
 from modernizer.dtsx import parse_package
@@ -109,7 +109,7 @@ def main():
             expr_total += 1
             names = {m.upper() for m in FUNC.findall(raw)} | set(CAST.findall(raw))
             funcs_all.update(names)
-            _sql, ok = sqlx.translate_expr(raw, a.target)
+            _sql, ok = ssisexpr.translate_expr(raw, a.target)
             if not ok:
                 expr_unsure += 1
                 funcs_unsure.update(names)
