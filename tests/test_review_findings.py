@@ -198,7 +198,7 @@ def test_insert_exec_is_scored_as_manual_work_and_an_aliased_update_names_the_re
 
 def test_a_select_into_a_temporary_table_is_not_a_model():
     result = assess([sql_package("select a into #work from stg.S")])
-    assert [i["kind"] for i in result["items"]] == ["sql_select"] and result["writers"] == []
+    assert [(i["kind"], i["mode"]) for i in result["items"]] == [("sql_temp", "manual")] and result["writers"] == []  # it fills working storage, it is no query for a variable
 
 
 def test_a_table_id_is_split_from_the_right_and_a_written_catalog_wins():

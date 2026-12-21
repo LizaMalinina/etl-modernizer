@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NoReturn, cast
 
 DTS = "{www.microsoft.com/SqlServer/Dts}"
 SQLTASK = "{www.microsoft.com/sqlserver/dts/tasks/sqltask}"
@@ -106,6 +107,9 @@ TASK_CLASS_KINDS = {
 CONTAINERS = ("foreach", "forloop", "sequence")
 MIN_FORMAT = 6
 
+Props = dict[str, str]  # the properties of a component, an output or a column as the package writes them: name -> text
+Edge = tuple[str, str, str]  # a path of a data flow: (from_ref, output_name, to_ref)
+
 
 @dataclass
 class Connection:
@@ -116,11 +120,16 @@ class Connection:
     scope: str = "package"  # package | project
 
 
+# Connections by name. The key admits None because a task or a component without a connection is looked up
+# as connections.get(None), which finds nothing; no connection is stored under None.
+Connections = dict[str | None, Connection]
+
+
 @dataclass
 class Output:
     name: str
-    props: dict
-    columns: list  # [(name, dtype, props)]
+    props: Props
+    columns: list[tuple[str, str, Props]]  # [(name, dtype, props)]
     disposition: str = ""  # errorRowDisposition: FailComponent | IgnoreFailure | RedirectRow
 
 
@@ -153,7 +162,7 @@ JOIN_TYPES = {"0": "full outer", "1": "left", "2": "inner"}
 DIMENSION_ROLES = {"1": "key", "2": "type1", "3": "type2", "4": "fixed"}  # ColumnType of a slowly changing dimension input column
 
 
-def _name_in_id(link):
+def _name_in_id(link: str | None) -> str:
     """The column name at the end of a column id such as "...Columns[Amount]"; "" when there is none."""
     hit = re.search(r"Columns\[(.+?)\]\}?$", link or "")
     return hit.group(1) if hit else ""
@@ -165,7 +174,7 @@ class ColumnFacts:
     expression: str = ""  # derived column: the expression, with every column written as its id
     friendly_expression: str = ""  # the same expression with column names
     reference_column: str = ""  # lookup: the reference column whose value the column takes
-    links: tuple = ()  # ids of the columns an output column is made from (conversion, sort, merge join, aggregate)
+    links: tuple[str, ...] = ()  # ids of the columns an output column is made from (conversion, sort, merge join, aggregate)
     feeds: str = ""  # union all: id of the output column an input column feeds
     cache_column: str = ""  # cache transform: the cache column an input column fills
     read_write: bool = False  # the component may change the input column in place
@@ -174,12 +183,12 @@ class ColumnFacts:
     sort_position: int = 0  # place of an input column in the sort key of its input; 0 when it is not part of it
 
     @property
-    def text(self):
+    def text(self) -> str:
         """The expression as a person reads it."""
         return self.friendly_expression or self.expression
 
 
-def column_facts(props):
+def column_facts(props: Props) -> ColumnFacts:
     """ColumnFacts from the raw properties of an input or output column."""
     return ColumnFacts(
         expression=props.get("Expression") or "",
@@ -215,8 +224,8 @@ class Conversion:
 @dataclass(frozen=True)
 class Lookup:
     """What a Lookup component compares and returns."""
-    joins: tuple  # ((input column, reference column), ...)
-    copies: tuple  # ((output column, reference column), ...) on the match output
+    joins: tuple[tuple[str, str], ...]  # ((input column, reference column), ...)
+    copies: tuple[tuple[str, str], ...]  # ((output column, reference column), ...) on the match output
     no_match: str  # redirect | ignore | error_output | fail, see lookup_no_match
     cached: bool  # reads a cache connection, not a table or query
 
@@ -227,18 +236,18 @@ class MergeJoin:
     join_type: str  # full outer | left | inner; "" when the package holds a code this tool does not know. A left join keeps the left input
     left: str  # name of the left input; "" when the package lists no inputs
     right: str
-    keys: tuple  # ((left column, right column), ...); empty when the package does not state the sort keys of both inputs
-    columns: tuple  # ((output column, "left" or "right", input column), ...); empty unless every output column names its input column
+    keys: tuple[tuple[str, str], ...]  # ((left column, right column), ...); empty when the package does not state the sort keys of both inputs
+    columns: tuple[tuple[str, str, str], ...]  # ((output column, "left" or "right", input column), ...); empty unless every output column names its input column
     nulls_match: bool  # a NULL key matches a NULL key
 
 
 @dataclass(frozen=True)
 class DimensionRoles:
     """How a Slowly Changing Dimension component treats its input columns."""
-    key: tuple
-    type1: tuple  # overwritten
-    type2: tuple  # history kept
-    fixed: tuple
+    key: tuple[str, ...]
+    type1: tuple[str, ...]  # overwritten
+    type2: tuple[str, ...]  # history kept
+    fixed: tuple[str, ...]
 
 
 @dataclass
@@ -247,67 +256,67 @@ class Component:
     name: str
     kind: str
     class_id: str
-    props: dict
+    props: Props
     connection: str | None
-    in_cols: list  # [(name, props)]
-    outputs: list  # [Output]
+    in_cols: list[tuple[str, Props]]  # [(name, props)]
+    outputs: list[Output]  # [Output]
     user_type: str = ""  # UserComponentTypeName of a managed component
-    col_map: list = field(default_factory=list)  # destinations: [(pipeline column, table column, dtype)]
-    in_types: dict = field(default_factory=dict)  # input column name -> SSIS data type, when the package records it
-    inputs: dict = field(default_factory=dict)  # input name -> [(column name, props)], for components with several inputs
+    col_map: list[tuple[str, str, str]] = field(default_factory=list)  # destinations: [(pipeline column, table column, dtype)]
+    in_types: dict[str, str] = field(default_factory=dict)  # input column name -> SSIS data type, when the package records it
+    inputs: dict[str | None, list[tuple[str, Props]]] = field(default_factory=dict)  # input name -> [(column name, props)], for components with several inputs
     # Column identities, for column-level lineage. SSIS names every pipeline column by the refId of the
     # output column that produced it; an input column carries that id as its lineageId.
-    out_ids: dict = field(default_factory=dict)  # output column refId -> (output name, column name, external column name or "")
-    in_lineage: list = field(default_factory=list)  # [(input column refId, column name, lineageId, props + usageType, externalColumn)]
+    out_ids: dict[str, tuple[str, str, str]] = field(default_factory=dict)  # output column refId -> (output name, column name, external column name or "")
+    in_lineage: list[tuple[str, str, str, Props]] = field(default_factory=list)  # [(input column refId, column name, lineageId, props + usageType, externalColumn)]
     dynamic: str = ""  # why the table or query is only known at run time, if so
-    out_types: dict = field(default_factory=dict)  # (output name, column name) -> ColumnType
-    aggregations: list = field(default_factory=list)  # [Aggregation], for an Aggregate component
-    error_outputs: list = field(default_factory=list)  # names of the outputs that receive the rows the component failed on
+    out_types: dict[tuple[str, str], ColumnType] = field(default_factory=dict)  # (output name, column name) -> ColumnType
+    aggregations: list[Aggregation] = field(default_factory=list)  # [Aggregation], for an Aggregate component
+    error_outputs: list[str] = field(default_factory=list)  # names of the outputs that receive the rows the component failed on
 
-    def stated_type(self, output, column):
+    def stated_type(self, output: str, column: str) -> ColumnType | None:
         """The full type of an output column, or None when the package does not state it."""
         return self.out_types.get((output, column))
 
     # ---- typed facts. Everything below reads the raw properties, so that no other module has to
     # know an SSIS property name. They are computed on demand: the access mode is applied after parsing.
     @property
-    def query(self):
+    def query(self) -> str:
         """The SQL command the component runs; "" when it reads or writes a table by name."""
         return self.props.get("SqlCommand") or ""
 
     @property
-    def table_name(self):
+    def table_name(self) -> str:
         """The table or view the component names, as written in the package; "" when it names none."""
         return self.props.get("OpenRowset") or self.props.get("TableOrViewName") or self.props.get("BulkInsertTableName") or ""
 
     @property
-    def script_lines(self):
+    def script_lines(self) -> int:
         """Number of non-empty lines of code in a script component."""
         return len([line for line in self.props.get("SourceCode", "").splitlines() if line.strip()])
 
     @property
-    def reads_cache(self):
+    def reads_cache(self) -> bool:
         """A lookup that reads a cache connection, which a Cache Transform fills at run time."""
         return self.kind == "lookup" and str(self.props.get("ConnectionType", "0")) == "1"
 
     @property
-    def reference_table(self):
+    def reference_table(self) -> str:
         """Fuzzy lookup: the reference table as written in the package; "" when it names none."""
         return self.props.get("ReferenceTableName") or ""
 
     @property
-    def term_reference(self):
+    def term_reference(self) -> tuple[str, str] | None:
         """Term lookup: (reference table, reference column) as written, or None."""
         table, column = self.props.get("RefTermTable"), self.props.get("RefTermColumn")
         return (table, column) if table and column else None
 
     @property
-    def merge_join(self):
-        left, right = (list(self.inputs) + ["", ""])[:2]  # the package lists the left input first
+    def merge_join(self) -> MergeJoin:
+        left, right = cast("list[str]", (list(self.inputs) + ["", ""])[:2])  # the package lists the left input first
         columns = self.input_columns()
         count = _whole(self.props.get("NumKeyColumns"))
 
-        def key_of(side):
+        def key_of(side: str) -> list[str]:
             """The first `count` sort key columns of an input, or nothing when they are not all stated."""
             ordered = sorted((facts.sort_position, name) for _ref, name, _lid, facts in columns if facts.input == side and facts.sort_position)[:count]
             return [name for _position, name in ordered] if [position for position, _name in ordered] == list(range(1, count + 1)) else []
@@ -320,22 +329,22 @@ class Component:
         return MergeJoin(JOIN_TYPES.get(str(self.props.get("JoinType", "2")), ""), left, right, keys, tuple(made) if stated else (),
                          str(self.props.get("TreatNullsAsEqual", "true")).lower() == "true")
 
-    def facts(self, output, column):
+    def facts(self, output: str, column: str) -> ColumnFacts:
         """ColumnFacts of an output column; empty facts when the component has no such column."""
         return next((column_facts(p) for o in self.outputs if o.name == output for n, _dt, p in o.columns if n == column), ColumnFacts())
 
-    def input_columns(self):
+    def input_columns(self) -> list[tuple[str, str, str, ColumnFacts]]:
         """[(input column refId, column name, lineage id, ColumnFacts)]"""
         return [(ref, name, lid, column_facts(props)) for ref, name, lid, props in self.in_lineage]
 
     @property
-    def derivations(self):
+    def derivations(self) -> list[Derivation]:
         """Derived column: every column it adds, then every input column it replaces in place."""
         added = [Derivation(name, column_facts(p).text, False) for o in self.outputs for name, _dt, p in o.columns]
         return added + [Derivation(name, column_facts(p).text, True) for name, p in self.in_cols if column_facts(p).text]
 
     @property
-    def conditions(self):
+    def conditions(self) -> list[tuple[str, str]]:
         """Conditional split: [(output name, condition)] for the outputs that have one, in the order SSIS tests them.
 
         A row leaves through the first output whose condition it meets, so the order is part of the logic.
@@ -347,39 +356,39 @@ class Component:
         return [(o.name, text) for o, text in sorted(stated, key=lambda pair: order[id(pair[0])])]
 
     @property
-    def removes_duplicates(self):
+    def removes_duplicates(self) -> bool:
         """Sort: rows with the same sort key are reduced to one."""
         return self.kind == "sort" and str(self.props.get("EliminateDuplicates", "")).lower() == "true"
 
     @property
-    def sort_keys(self):
+    def sort_keys(self) -> list[str]:
         """Sort: the input columns it sorts by, in key order."""
         keyed = [(abs(int(p["NewSortKeyPosition"])), name) for name, p in self.in_cols
                  if re.fullmatch(r"-?[1-9]\d*", str(p.get("NewSortKeyPosition", "")))]
         return [name for _position, name in sorted(keyed)]
 
     @property
-    def conversions(self):
+    def conversions(self) -> list[Conversion]:
         """Data conversion: [Conversion], one per output column."""
         return [Conversion(o.name, name, _name_in_id(p.get("SourceInputColumnLineageID")) or name, dt)
                 for o in self.outputs for name, dt, p in o.columns]
 
-    def union_mapping(self, input_name):
+    def union_mapping(self, input_name: str | None) -> dict[str, str]:
         """Union all: {output column: input column} for the input of that name."""
         return {_name_in_id(p.get("OutputColumnLineageID")): name for name, p in self.inputs.get(input_name, [])
                 if _name_in_id(p.get("OutputColumnLineageID"))}
 
     @property
-    def lookup(self):
+    def lookup(self) -> Lookup:
         joins = tuple((name, p["JoinToReferenceColumn"]) for name, p in self.in_cols if p.get("JoinToReferenceColumn"))
         copies = tuple((name, p.get("CopyFromReferenceColumn", name)) for o in self.outputs for name, _dt, p in o.columns
                        if "no match" not in (o.name or "").lower())
         return Lookup(joins, copies, lookup_no_match(self), self.reads_cache)
 
     @property
-    def dimension_roles(self):
+    def dimension_roles(self) -> DimensionRoles:
         """Slowly changing dimension: the input columns by the role the component gives them."""
-        roles = {role: [] for role in DIMENSION_ROLES.values()}
+        roles: dict[str, list[str]] = {role: [] for role in DIMENSION_ROLES.values()}
         for name, p in self.in_cols:
             role = DIMENSION_ROLES.get(str(p.get("ColumnType", "")))
             if role:
@@ -389,12 +398,12 @@ class Component:
 
 @dataclass
 class DataFlow:
-    components: dict = field(default_factory=dict)  # ref -> Component
-    edges: list = field(default_factory=list)  # (from_ref, output_name, to_ref)
-    edge_inputs: dict = field(default_factory=dict)  # (from_ref, output_name, to_ref) -> name of the input it arrives on
-    dangling: list = field(default_factory=list)  # (start id, end id) of paths that name a component the data flow does not hold
+    components: dict[str, Component] = field(default_factory=dict)  # ref -> Component
+    edges: list[Edge] = field(default_factory=list)  # (from_ref, output_name, to_ref)
+    edge_inputs: dict[Edge, str] = field(default_factory=dict)  # (from_ref, output_name, to_ref) -> name of the input it arrives on
+    dangling: list[tuple[str, str]] = field(default_factory=list)  # (start id, end id) of paths that name a component the data flow does not hold
 
-    def upstream(self, ref):
+    def upstream(self, ref: str) -> list[tuple[str, str]]:
         return [(a, o) for a, o, b in self.edges if b == ref]
 
 
@@ -412,7 +421,7 @@ class Task:
     container: str | None = None
     event: str | None = None  # name of the event handler the task runs in, if any
     sql_source: str = "DirectInput"  # DirectInput | Variable | FileConnection
-    prop_expressions: dict = field(default_factory=dict)  # property name -> SSIS expression
+    prop_expressions: dict[str, str] = field(default_factory=dict)  # property name -> SSIS expression
     note: str = ""
     disabled: bool = False  # the task, or a container it sits in, is disabled: it does not run
 
@@ -421,29 +430,32 @@ class Task:
 class Package:
     name: str
     path: str
-    connections: dict
-    tasks: list
-    constraints: list  # (from_ref, to_ref)
-    variables: dict = field(default_factory=dict)  # "Namespace::Name" -> value, or None when it is an expression
-    constraint_expressions: list = field(default_factory=list)  # (from_ref, to_ref, expression)
+    connections: Connections
+    tasks: list[Task]
+    constraints: list[tuple[str, str]]  # (from_ref, to_ref)
+    variables: dict[str, str | None] = field(default_factory=dict)  # "Namespace::Name" -> value, or None when it is an expression
+    constraint_expressions: list[tuple[str, str, str]] = field(default_factory=list)  # (from_ref, to_ref, expression)
     format_version: int | None = None
 
     @property
-    def running_tasks(self):
+    def running_tasks(self) -> list[Task]:
         """The tasks that run: everything but disabled tasks and the contents of disabled containers."""
         return [task for task in self.tasks if not task.disabled]
 
 
-def _props(el):
-    out = {}
+# ElementTree types every attribute as "str | None". Names and ids are attributes SSIS writes on every element
+# of that kind, and the dataclasses declare them as str. A file that lacks one is still parsed: the parser puts
+# the empty string in its place, so that a str is a str everywhere else.
+def _props(el: ET.Element) -> Props:
+    out: Props = {}
     node = el.find("properties")
     if node is not None:
         for p in node.findall("property"):
-            out[p.get("name")] = (p.text or "").strip()
+            out[(p.get("name") or "")] = (p.text or "").strip()
     return out
 
 
-def component_kind(cls, user_type="", contact=""):
+def component_kind(cls: str, user_type: str = "", contact: str = "") -> str:
     """Normalised kind of a data flow component."""
     kind = COMPONENT_KINDS.get(cls)
     if kind:
@@ -465,7 +477,7 @@ def component_kind(cls, user_type="", contact=""):
     return "unknown"
 
 
-def lookup_no_match(comp):
+def lookup_no_match(comp: Component) -> str:
     """What a lookup does with a row that finds no reference row.
 
     redirect      sent to the no-match output (NoMatchBehavior = 1)
@@ -479,7 +491,7 @@ def lookup_no_match(comp):
     return {"IgnoreFailure": "ignore", "RedirectRow": "error_output"}.get(disposition, "fail")
 
 
-def task_kind(etype):
+def task_kind(etype: str) -> str:
     """Normalised kind of a control flow executable."""
     if etype in TASK_KINDS:
         return TASK_KINDS[etype]
@@ -493,12 +505,12 @@ def task_kind(etype):
     return "other"
 
 
-def _whole(text):
+def _whole(text: str | None) -> int:
     """An attribute that holds a whole number; 0 when it is absent or not a number."""
-    return int(text) if (text or "").isdigit() else 0
+    return int(cast(str, text)) if (text or "").isdigit() else 0  # text: only digits pass the test
 
 
-def _component(el):
+def _component(el: ET.Element) -> Component:
     cls = el.get("componentClassID", "")
     props = _props(el)
     user = props.get("UserComponentTypeName", "")
@@ -513,15 +525,15 @@ def _component(el):
     for o in el.findall("outputs/output"):
         if o.get("isErrorOut") == "true":
             continue
-        cols = [(oc.get("name"), oc.get("dataType", ""), _props(oc)) for oc in o.findall("outputColumns/outputColumn")]
-        outputs.append(Output(o.get("name"), _props(o), cols, o.get("errorRowDisposition", "")))
-    ext = {x.get("refId"): (x.get("name"), x.get("dataType", "")) for x in el.findall("inputs/input/externalMetadataColumns/externalMetadataColumn")}
+        cols = [(oc.get("name") or "", oc.get("dataType", ""), _props(oc)) for oc in o.findall("outputColumns/outputColumn")]
+        outputs.append(Output(o.get("name") or "", _props(o), cols, o.get("errorRowDisposition", "")))
+    ext = {x.get("refId"): (x.get("name") or "", x.get("dataType", "")) for x in el.findall("inputs/input/externalMetadataColumns/externalMetadataColumn")}
     col_map = []
     for ic in el.findall("inputs/input/inputColumns/inputColumn"):
         target = ext.get(ic.get("externalMetadataColumnId"))
         if target:
             col_map.append((ic.get("cachedName") or ic.get("name") or "", target[0], target[1]))
-    in_types = {ic.get("cachedName") or ic.get("name") or "": ic.get("cachedDataType") for ic in el.findall("inputs/input/inputColumns/inputColumn") if ic.get("cachedDataType")}
+    in_types = {ic.get("cachedName") or ic.get("name") or "": cast(str, ic.get("cachedDataType")) for ic in el.findall("inputs/input/inputColumns/inputColumn") if ic.get("cachedDataType")}
     inputs = {i.get("name"): [(ic.get("cachedName") or ic.get("name") or "", _props(ic)) for ic in i.findall("inputColumns/inputColumn")] for i in el.findall("inputs/input")}
     out_ids, out_types = {}, {}
     for o in el.findall("outputs/output"):
@@ -529,10 +541,10 @@ def _component(el):
             continue
         for oc in o.findall("outputColumns/outputColumn"):
             if oc.get("dataType"):
-                out_types[(o.get("name"), oc.get("name"))] = ColumnType(oc.get("dataType"), *(_whole(oc.get(a)) for a in ("length", "precision", "scale")))
-        external = {x.get("refId"): x.get("name") for x in o.findall("externalMetadataColumns/externalMetadataColumn")}
+                out_types[(o.get("name") or "", (oc.get("name") or ""))] = ColumnType(oc.get("dataType") or "", *(_whole(oc.get(a)) for a in ("length", "precision", "scale")))
+        external = {x.get("refId"): (x.get("name") or "") for x in o.findall("externalMetadataColumns/externalMetadataColumn")}
         for oc in o.findall("outputColumns/outputColumn"):
-            out_ids[oc.get("lineageId") or oc.get("refId")] = (o.get("name"), oc.get("name"), external.get(oc.get("externalMetadataColumnId"), ""))
+            out_ids[oc.get("lineageId") or oc.get("refId") or ""] = (o.get("name") or "", (oc.get("name") or ""), external.get(oc.get("externalMetadataColumnId"), ""))
     in_lineage = []
     for i in el.findall("inputs/input"):
         for ic in i.findall("inputColumns/inputColumn"):
@@ -545,20 +557,20 @@ def _component(el):
     aggregations = []
     if kind == "aggregate":
         input_names = {ref: name for ref, name, _lid, _facts in in_lineage}
-        for o in outputs:
-            for name, _dt, facts in o.columns:
+        for output in outputs:
+            for name, _dt, facts in output.columns:
                 link = facts.get("AggregationColumnId", "").strip("#{}")
                 by_position = re.search(r"Columns\[(.+?)\]$", link)  # the id ends in the input column's name
                 source = input_names.get(link) or (by_position.group(1) if by_position else "")
                 code = str(facts.get("AggregationType", "0"))
-                aggregations.append(Aggregation(o.name, name, AGGREGATE_FUNCTIONS.get(code, f"unknown ({code})"), source))
-    error_outputs = [o.get("name") for o in el.findall("outputs/output") if o.get("isErrorOut") == "true"]
-    return Component(el.get("refId"), el.get("name"), kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
+                aggregations.append(Aggregation(output.name, name, AGGREGATE_FUNCTIONS.get(code, f"unknown ({code})"), source))
+    error_outputs = [(o.get("name") or "") for o in el.findall("outputs/output") if o.get("isErrorOut") == "true"]
+    return Component(el.get("refId") or "", el.get("name") or "", kind, cls, props, conn, in_cols, outputs, user_type=user.split(",")[0], col_map=col_map,
                      in_types=in_types, inputs=inputs, out_ids=out_ids, in_lineage=in_lineage, out_types=out_types, aggregations=aggregations,
                      error_outputs=error_outputs)
 
 
-def _dataflow(pipeline):
+def _dataflow(pipeline: ET.Element) -> DataFlow:
     df = DataFlow()
     for c in pipeline.findall("components/component"):
         comp = _component(c)
@@ -574,7 +586,7 @@ def _dataflow(pipeline):
     return df
 
 
-def _apply_access_mode(comp, variables):
+def _apply_access_mode(comp: Component, variables: dict[str, str | None]) -> None:
     """Make SqlCommand / OpenRowset reflect the component's AccessMode.
 
     Packages often keep a stale SqlCommand after the access mode was switched
@@ -587,7 +599,7 @@ def _apply_access_mode(comp, variables):
         return
     p = comp.props
 
-    def from_variable(prop, target):
+    def from_variable(prop: str, target: str) -> None:
         var = p.get(prop, "")
         value = variables.get(var)
         p["SqlCommand" if target == "OpenRowset" else "OpenRowset"] = ""
@@ -606,27 +618,28 @@ def _apply_access_mode(comp, variables):
         from_variable("SqlCommandVariable", "SqlCommand")
 
 
-def _is_disabled(executable):
+def _is_disabled(executable: ET.Element) -> bool:
     """A disabled executable does not run. Format 8 writes an attribute, format 6 a property element."""
-    def yes(text):
+    def yes(text: str | None) -> bool:
         return (text or "").strip().lower() in ("true", "1", "-1")
     return yes(executable.get(f"{DTS}Disabled")) or any(
         p.get(f"{DTS}Name") == "Disabled" and yes(p.text) for p in executable.findall(f"{DTS}Property"))
 
 
-def _walk(parent, conn_by_id, tasks, container=None, event=None, disabled=False):
+def _walk(parent: ET.Element, conn_by_id: dict[str, str], tasks: list[Task], container: str | None = None, event: str | None = None,
+          disabled: bool = False) -> None:
     """Collect the executables under `parent`, including those inside containers and event handlers."""
     execs = parent.find(f"{DTS}Executables")
     for e in (execs.findall(f"{DTS}Executable") if execs is not None else []):
         etype = e.get(f"{DTS}ExecutableType") or e.get(f"{DTS}CreationName") or ""
         kind = task_kind(etype)
-        t = Task(e.get(f"{DTS}refId"), e.get(f"{DTS}ObjectName"), kind, etype, container=container, event=event,
+        t = Task(e.get(f"{DTS}refId") or "", e.get(f"{DTS}ObjectName") or "", kind, etype, container=container, event=event,
                  disabled=disabled or _is_disabled(e))
-        t.prop_expressions = {pe.get(f"{DTS}Name"): (pe.text or "").strip() for pe in e.findall(f"{DTS}PropertyExpression")}
+        t.prop_expressions = {(pe.get(f"{DTS}Name") or ""): (pe.text or "").strip() for pe in e.findall(f"{DTS}PropertyExpression")}
         od = e.find(f"{DTS}ObjectData")
         if od is not None:
             if kind == "dataflow" and od.find("pipeline") is not None:
-                t.dataflow = _dataflow(od.find("pipeline"))
+                t.dataflow = _dataflow(cast(ET.Element, od.find("pipeline")))  # found: tested in the line above
             elif kind == "sql":
                 d = od.find(f"{SQLTASK}SqlTaskData")
                 if d is not None:
@@ -646,20 +659,20 @@ def _walk(parent, conn_by_id, tasks, container=None, event=None, disabled=False)
         _walk_handlers(e, conn_by_id, tasks, owner=t.name, disabled=t.disabled)
 
 
-def _walk_handlers(parent, conn_by_id, tasks, owner=None, disabled=False):
+def _walk_handlers(parent: ET.Element, conn_by_id: dict[str, str], tasks: list[Task], owner: str | None = None, disabled: bool = False) -> None:
     handlers = parent.find(f"{DTS}EventHandlers")
     for h in (handlers.findall(f"{DTS}EventHandler") if handlers is not None else []):
         name = h.get(f"{DTS}EventName") or h.get(f"{DTS}CreationName") or "event"
         _walk(h, conn_by_id, tasks, container=owner, event=name, disabled=disabled)
 
 
-def _connection(cm, scope="package"):
+def _connection(cm: ET.Element, scope: str = "package") -> Connection:
     inner = cm.find(f"{DTS}ObjectData/{DTS}ConnectionManager")
     cs = inner.get(f"{DTS}ConnectionString", "") if inner is not None else ""
-    return Connection(cm.get(f"{DTS}ObjectName"), cm.get(f"{DTS}CreationName", ""), cs, cm.get(f"{DTS}DTSID", ""), scope)
+    return Connection(cm.get(f"{DTS}ObjectName") or "", cm.get(f"{DTS}CreationName", ""), cs, cm.get(f"{DTS}DTSID", ""), scope)
 
 
-def _read_xml(path):
+def _read_xml(path: str | Path) -> ET.Element:
     """Parse an XML file, refusing document type declarations.
 
     Packages come from outside; a DTD is never part of a .dtsx file and is the
@@ -670,7 +683,7 @@ def _read_xml(path):
     """
     data = Path(path).read_bytes()
 
-    def refuse(*_declaration):
+    def refuse(*_declaration: object) -> NoReturn:
         raise ValueError("document type declarations are not allowed in a package file")
 
     checker = expat.ParserCreate()
@@ -681,7 +694,7 @@ def _read_xml(path):
     return ET.fromstring(data)
 
 
-def parse_connection_manager(path):
+def parse_connection_manager(path: str | Path) -> Connection:
     """Parse a project-level connection manager file (.conmgr)."""
     root = _read_xml(path)
     if root.tag != f"{DTS}ConnectionManager":
@@ -689,7 +702,7 @@ def parse_connection_manager(path):
     return _connection(root, scope="project")
 
 
-def parse_package(path, project_connections=None):
+def parse_package(path: str | Path, project_connections: Connections | None = None) -> Package:
     """Parse one package. project_connections: {name: Connection} shared by the SSIS project."""
     path = Path(path)
     root = _read_xml(path)
@@ -699,9 +712,10 @@ def parse_package(path, project_connections=None):
     version = None
     for p in root.findall(f"{DTS}Property"):
         if p.get(f"{DTS}Name") == "PackageFormatVersion" and (p.text or "").strip().isdigit():
-            version = int(p.text.strip())
+            version = int(cast(str, p.text).strip())  # text: tested in the line above
     if version is not None and version < MIN_FORMAT:
         raise ValueError(f"{path.name}: package format {version} (SSIS 2005/2008) is not supported; upgrade the package first")
+    conns: Connections
     conns, by_id = {}, {}
     for c in (project_connections or {}).values():
         conns[c.name] = c
@@ -717,7 +731,7 @@ def parse_package(path, project_connections=None):
         is_expr = (v.get(f"{DTS}EvaluateAsExpression") or "").lower() in ("true", "1", "-1")
         val = v.find(f"{DTS}VariableValue")
         variables[key] = None if is_expr else ((val.text or "").strip() if val is not None else "")
-    tasks = []
+    tasks: list[Task] = []
     _walk(root, by_id, tasks)
     _walk_handlers(root, by_id, tasks)
     for t in tasks:
@@ -727,10 +741,10 @@ def parse_package(path, project_connections=None):
     constraints, constraint_expressions = [], []
     pcs = root.find(f"{DTS}PrecedenceConstraints")
     for pc in (pcs.findall(f"{DTS}PrecedenceConstraint") if pcs is not None else []):
-        constraints.append((pc.get(f"{DTS}From"), pc.get(f"{DTS}To")))
+        constraints.append((pc.get(f"{DTS}From") or "", pc.get(f"{DTS}To") or ""))
     for pc in root.iter(f"{DTS}PrecedenceConstraint"):
         if (pc.get(f"{DTS}Expression") or "").strip():
-            constraint_expressions.append((pc.get(f"{DTS}From"), pc.get(f"{DTS}To"), pc.get(f"{DTS}Expression").strip()))
+            constraint_expressions.append((pc.get(f"{DTS}From") or "", pc.get(f"{DTS}To") or "", cast(str, pc.get(f"{DTS}Expression")).strip()))
     used = {t.connection for t in tasks if t.connection}
     used |= {c.connection for t in tasks if t.dataflow for c in t.dataflow.components.values() if c.connection}
     conns = {n: c for n, c in conns.items() if c.scope == "package" or n in used}
@@ -738,14 +752,14 @@ def parse_package(path, project_connections=None):
                    variables=variables, constraint_expressions=constraint_expressions, format_version=version)
 
 
-def unreadable_package(path, reason):
+def unreadable_package(path: str | Path, reason: str) -> Package:
     """Stand-in for a file that could not be parsed, so that it is scored instead of skipped."""
     path = Path(path)
     task = Task(str(path), path.name, "unreadable_package", "", note=reason)
     return Package(path.stem, str(path), {}, [task], [])
 
 
-def parse_folder(folder):
+def parse_folder(folder: str | Path) -> list[Package]:
     """Parse every .dtsx under `folder`.
 
     Project connection managers (*.conmgr next to the packages) are attached to
@@ -757,7 +771,7 @@ def parse_folder(folder):
     files = [folder] if folder.is_file() else sorted(folder.rglob("*.dtsx"), key=lambda p: p.as_posix())  # the same order on every operating system
     if folder.is_file():
         folder = folder.parent
-    project = {}
+    project: dict[Path, Connections] = {}
     pkgs = []
     for p in files:
         if p.parent not in project:
@@ -772,7 +786,7 @@ def parse_folder(folder):
             pkgs.append(parse_package(p, project[p.parent]))
         except (ET.ParseError, ValueError, OSError, RecursionError) as e:  # RecursionError: containers nested thousands deep
             pkgs.append(unreadable_package(p, f"{type(e).__name__}: {e}"))
-    counts = {}
+    counts: dict[str, int] = {}
     for pkg in pkgs:
         counts[pkg.name] = counts.get(pkg.name, 0) + 1
     for pkg in pkgs:

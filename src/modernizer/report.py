@@ -4,11 +4,18 @@ from __future__ import annotations
 import os
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date, datetime, timezone
+from typing import TYPE_CHECKING
 
 from jinja2 import Template
 
 from . import sqlx
+
+if TYPE_CHECKING:  # the report only reads these; importing them at run time would tie the modules together for nothing
+    from .assess import Assessment, LineageEdge
+    from .crypto import Row as CryptoRow
+    from .dbtgen import Generator
 
 TEMPLATE = Template(r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -119,7 +126,7 @@ NAMES = {"fabric": "Microsoft Fabric", "tsql": "SQL Server", "snowflake": "Snowf
          "bigquery": "BigQuery", "postgres": "PostgreSQL", "duckdb": "DuckDB"}
 
 
-def report_date():
+def report_date() -> date:
     """The date printed on the report: today, or the day of SOURCE_DATE_EPOCH when it is set.
 
     The date is the only part of the output that does not follow from the input. Setting the
@@ -129,7 +136,7 @@ def report_date():
     return datetime.fromtimestamp(int(epoch), timezone.utc).date() if epoch.isdigit() else date.today()
 
 
-def render(result, gen, crypto_rows, dialect, title="SSIS migration assessment"):
+def render(result: Assessment, gen: Generator, crypto_rows: Sequence[CryptoRow], dialect: str, title: str = "SSIS migration assessment") -> str:
     n_tests = sum(len(m.tests) for m in gen.models)
     return TEMPLATE.render(
         title=title, today=report_date().isoformat(), dialect=NAMES.get(dialect, dialect), t=result["totals"], packages=result["packages"],
@@ -139,11 +146,11 @@ def render(result, gen, crypto_rows, dialect, title="SSIS migration assessment")
         procedures_sized=any(i["kind"] in ("proc_dml", "proc_query", "proc_repeat") for i in result["items"]))
 
 
-def mermaid(edges):
-    def nid(t):
+def mermaid(edges: Sequence[LineageEdge]) -> str:
+    def nid(t: str) -> str:
         return re.sub(r"[^A-Za-z0-9]", "_", t)
 
-    cats = defaultdict(set)
+    cats: defaultdict[str, set[str]] = defaultdict(set)
     for e in edges:
         for t in (e["src"], e["dst"]):
             cats[sqlx.TableId.parse(t).catalog].add(t)
@@ -164,7 +171,7 @@ def mermaid(edges):
 PALETTE = ["#0b5cad", "#1f8a5b", "#8a5cd6", "#c98a12", "#5b6b7a", "#c2413b"]
 
 
-def lineage_svg(edges):
+def lineage_svg(edges: Sequence[LineageEdge]) -> str:
     """Layered left-to-right lineage as inline SVG (no external libraries, works offline)."""
     from html import escape
     pairs = sorted({(e["src"], e["dst"]) for e in edges if e["src"] != e["dst"]})
@@ -172,9 +179,9 @@ def lineage_svg(edges):
     if not nodes:
         return "<p>No table lineage found.</p>"
     ins = {n: [a for a, b in pairs if b == n] for n in nodes}
-    depth = {}
+    depth: dict[str, int] = {}
 
-    def d(n, stack=()):
+    def d(n: str, stack: tuple[str, ...] = ()) -> int:
         if n in depth:
             return depth[n]
         if n in stack:
@@ -185,12 +192,12 @@ def lineage_svg(edges):
         d(n)
     cats = sorted({sqlx.TableId.parse(n).catalog for n in nodes})
     colour = {c: PALETTE[i % len(PALETTE)] for i, c in enumerate(cats)}
-    cols = {}
+    cols: dict[int, list[str]] = {}
     for n in nodes:
         cols.setdefault(depth[n], []).append(n)
     w, h, gx, gy, top = 200, 40, 90, 12, 34
-    pos = {}
-    order = {}
+    pos: dict[str, tuple[int, int]] = {}
+    order: dict[str, int] = {}
     for k in sorted(cols):
         # order by average position of parents to reduce crossings
         cols[k].sort(key=lambda n: (sum(order.get(a, 0) for a in ins[n]) / len(ins[n]) if ins[n] else 0, n))

@@ -33,7 +33,7 @@ PATTERNS = {  # what is counted in a body, after comments and string literals ar
 POINTS = {"insert": 3, "update": 3, "delete": 1, "merge": 4, "truncate": 1, "select_into": 3, "drop": 1, "exec": 2, "cursor": 5, "while": 5, "dynamic_sql": 5, "temp_table": 1}
 
 
-def normalise(name, default_schema="dbo"):
+def normalise(name: str, default_schema: str = "dbo") -> str:
     """'[Integration].[GetLineageKey]' -> 'integration.getlineagekey'."""
     parts = [p.strip().strip("[]") for p in re.split(r"\.(?![^\[]*\])", name) if p.strip()]
     if len(parts) == 1:
@@ -41,7 +41,7 @@ def normalise(name, default_schema="dbo"):
     return ".".join(parts[-2:]).lower()
 
 
-def called_procedure(sql):
+def called_procedure(sql: str) -> str | None:
     """Name of the procedure an EXEC statement calls, normalised, or None."""
     m = CALL.search(sql or "")
     return normalise(m.group(1)) if m else None
@@ -52,31 +52,31 @@ class Procedure:
     name: str
     path: str
     lines: int
-    counts: dict = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
 
     @property
-    def changes_data(self):
+    def changes_data(self) -> bool:
         """True unless the body is a plain query: no data changes, calls, loops, cursors or dynamic SQL."""
         return any(self.counts.get(k) for k in ("insert", "update", "delete", "merge", "truncate", "select_into", "drop", "exec", "dynamic_sql", "cursor", "while"))
 
     @property
-    def points(self):
+    def points(self) -> float:
         if not self.changes_data:
             return 2.0  # only returns rows: its SELECT can replace the call
         return float(max(2, sum(POINTS[k] * n for k, n in self.counts.items() if k in POINTS)))
 
     @property
-    def summary(self):
+    def summary(self) -> str:
         found = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in self.counts.items() if n and k != "select")
         return f"{self.lines} lines; " + (found or f"{self.counts.get('select', 0)} select only")
 
 
-def _strip(sql):
+def _strip(sql: str) -> str:
     """Blank out string literals and comments in one pass, so that a -- inside a string is not taken for a comment."""
     return re.sub(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", lambda m: "''" if m.group().startswith("'") else " ", sql, flags=re.S)
 
 
-def load(folder):
+def load(folder: str | Path) -> dict[str, Procedure]:
     """{normalised name: Procedure} for every CREATE PROCEDURE found under `folder`."""
     out = {}
     for path in sorted(Path(folder).rglob("*.sql")):

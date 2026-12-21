@@ -89,3 +89,17 @@ def test_an_insert_without_a_column_list_is_reported_by_position():
     notes = [row["note"] for row in collineage.column_lineage(packages)]
     assert "the query calls this value foo" in notes[0] and "fills the table by position" in notes[2]
     assert any("names no columns and fills the table by position" in note for note in gen.models[0].notes)
+
+
+def test_a_statement_that_writes_to_a_temporary_table_or_a_table_variable_makes_no_model_of_it():
+    """The type checker pointed at this: such a table was taken for a table of the estate called dbo.t."""
+    for working_table, declaration in (("#t", ""), ("@t", "DECLARE @t TABLE (k int); ")):
+        sql = f"{declaration}INSERT INTO {working_table} (k) SELECT k FROM dbo.X; UPDATE {working_table} SET k = 1; INSERT INTO dw.T (k) SELECT k FROM {working_table}"
+        packages, result, gen = sql_estate(sql)
+        assert [(m.table, m.rank) for m in gen.models] == [("DWH.dw.T", 2)]  # no model for the working table
+        assert result["edges"] == [] and not gen.staging
+        assert [(i["kind"], i["mode"]) for i in result["items"] if i["kind"] == "sql_temp"] == [("sql_temp", "manual")] * 2
+        assert [row["target_table"] for row in collineage.column_lineage(packages)] == ["DWH.dw.T"]
+    for sql in ("SELECT k INTO #a FROM dbo.X", "MERGE #m AS t USING dbo.X AS s ON t.k = s.k WHEN NOT MATCHED THEN INSERT (k) VALUES (s.k);", "DELETE FROM @t"):
+        _packages, result, gen = sql_estate(sql)
+        assert gen.models == [] and [i["kind"] for i in result["items"]] == ["sql_temp"]

@@ -9,6 +9,9 @@ through one of the functions below, so that text from a package stays text.
 from __future__ import annotations
 
 import re
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 _OPENERS = re.compile(r"\{\{|\{%|\{#")
 # The only Jinja the generator writes into the body of a model, a test or an analysis.
@@ -19,17 +22,17 @@ _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 _NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)?")
 
 
-def one_line(text) -> str:
+def one_line(text: object) -> str:
     """The text on one line: every run of white space, line breaks included, becomes one space."""
     return " ".join(str(text).split())
 
 
-def literal(text) -> str:
+def literal(text: object) -> str:
     """The text with every opening Jinja delimiter written so that dbt prints it instead of running it."""
     return _OPENERS.sub(lambda found: "{{ '%s' }}" % found.group(), str(text))
 
 
-def body(text) -> str:
+def body(text: str) -> str:
     """SQL the generator assembled: its own Jinja is kept, any other opening delimiter is printed as text.
 
     A piece of package text that is spelled exactly like one of the generator's
@@ -43,22 +46,22 @@ def body(text) -> str:
     return "".join(out) + literal(text[position:])
 
 
-def comment(text) -> str:
+def comment(text: object) -> str:
     """Text for a SQL comment: one line, cannot close a block comment, no Jinja."""
     return literal(one_line(text).replace("*/", "* /"))
 
 
-def in_comment(text) -> str:
+def in_comment(text: object) -> str:
     """As comment(), for text placed inside SQL that body() will go over afterwards."""
     return one_line(text).replace("*/", "* /")
 
 
-def jinja_string(text) -> str:
+def jinja_string(text: object) -> str:
     """The text as a quoted string inside a Jinja expression, for source() and ref() arguments."""
     return "'" + str(text).replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def csv_cell(value):
+def csv_cell(value: _T) -> _T | str:
     """A CSV cell that a spreadsheet will not take for a formula: a leading apostrophe is added where one could be. A plain number is left as it is."""
     text = str(value)
     return "'" + text if text.startswith(_FORMULA_START) and not _NUMBER.fullmatch(text) else value

@@ -36,6 +36,10 @@ jobs:
       - name: Lint
         run: ruff check src tests tools
 
+      # Every function of the package states its types; the configuration is in pyproject.toml.
+      - name: Type check
+        run: mypy
+
       # Unit tests, including the regression tests on real packages in tests/fixtures/real.
       - name: Tests
         run: pytest -q

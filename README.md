@@ -89,7 +89,8 @@ Each of these is counted, scored and listed as manual work rather than dropped. 
   state, a destination that names no table.
 - In Execute SQL tasks: a MERGE that deletes, updates conditionally or sets
   other values than it inserts; a statement that reads a temporary table or a
-  table function.
+  table function. A statement that writes to a temporary table or a table
+  variable makes no model: that table only exists while the task runs.
 - Tables or queries supplied by a variable or a property expression at run time.
 - Package files it cannot read: package format below 6 (SSIS 2005/2008),
   encrypted packages, invalid XML.
@@ -342,20 +343,20 @@ at pinned commits.
   invisible to it.
 - The live TLS scan must run on a machine with OpenSSL 3.5+, otherwise it
   reports "inconclusive" rather than guess.
-- Type hints are sparse and no type checker runs (#29).
 
 ## Demo and tests
 
 ```
 pip install -e ".[dev]" -c constraints.txt
-pytest -q                  # 328 tests, including the real-package fixtures and a dbt build of their SQL
+pytest -q                  # 330 tests, including the real-package fixtures and a dbt build of their SQL
 pytest -q -m "not slow"    # the same without the dbt build
 ruff check src tests tools
+mypy                       # every function of the package states its types
 bash tools/run_demo.sh     # assess the sample estate, generate for DuckDB, build with dbt
 ```
 
 The demo ends with `PASS=26 WARN=1` (19 models, of which 9 are staging models);
-the warning is the reject-row test firing on purpose. `.github/workflows/tests.yml` runs the linter, the tests and the demo on
+the warning is the reject-row test firing on purpose. `.github/workflows/tests.yml` runs the linter, the type checker, the tests and the demo on
 Python 3.11, 3.12 and 3.13 for every pull request, and the tests on Windows.
 
 ```
@@ -377,5 +378,5 @@ secret for 10+ years, P3 is authentication only.
 ## Open work
 
 Tracked as issues, not here: effort calibration (#6), more input formats (#8),
-what the column lineage does not trace (#17), type hints and the remaining
-points of the engineering audit (#29).
+what the column lineage does not trace (#17), the remaining points of the
+engineering audit (#29).
