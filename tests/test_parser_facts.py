@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROPERTY_NAMES = [
     "SqlCommand", "OpenRowset", "TableOrViewName", "BulkInsertTableName", "AccessMode", "ConnectionType", "SourceCode",
     "Expression", "FriendlyExpression", "JoinToReferenceColumn", "CopyFromReferenceColumn", "NoMatchBehavior", "JoinType",
-    "NumKeyColumns", "ColumnType", "AggregationType", "AggregationColumnId", "SourceInputColumnLineageID", "OutputColumnLineageID",
+    "NumKeyColumns", "TreatNullsAsEqual", "cachedSortKeyPosition", "sortKeyPosition", "ColumnType", "AggregationType", "AggregationColumnId", "SourceInputColumnLineageID", "OutputColumnLineageID",
     "InputColumnID", "SortColumnId", "CustomLineageID", "CacheColumnName", "ReferenceTableName", "RefTermTable", "RefTermColumn",
     "UserComponentTypeName", "usageType", "externalColumn",
 ]
@@ -72,7 +72,7 @@ def test_facts_of_real_packages():
     assert union.union_mapping("no such input") == {}
     assert real["DataMatching", "FuzzyMatches"].reference_table == "_x005B_dbo_x005D_._x005B_CustomersClean_x005D_"  # as written in the package
     assert real["TermExtractionLookup", "Term Lookup"].term_reference == ("[dbo].[Terms]", "Term")
-    assert real["DataMining", "Merge Join"].join_type == "inner"
+    assert real["DataMining", "Merge Join"].merge_join.join_type == "inner"
 
 
 def test_column_facts_keep_what_the_package_says_and_nothing_else():

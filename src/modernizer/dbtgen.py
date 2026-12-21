@@ -334,11 +334,28 @@ class Generator:
                         branches.append(f"select * from {u}")
                 return add(key, c.name, "\nunion all\n".join(branches), [nm for nm, _dt, _stated in out_cols] if mapped_all else pcols)
             if c.kind == "merge_join":
-                jt = c.join_type
-                notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
-                rank[0] = 2  # the join condition is a TODO, so the model cannot be right as generated
-                other = ups[1] if len(ups) > 1 else prev
-                return add(key, c.name, f"select a.*, b.*\nfrom {prev} as a\n{jt} join {other} as b\n    on 1 = 1 /* TODO join keys */", None)
+                join = c.merge_join
+                arrives = {df.edge_inputs.get((a, o, ref)): u for (a, o), u in zip(df.upstream(ref), ups)}
+                sided = len(ups) == 2 and bool(join.left) and join.left in arrives and join.right in arrives
+                # the left input is the one a left join keeps; without the input names the order of the paths is all there is
+                left, right = (arrives[join.left], arrives[join.right]) if sided else (prev, ups[1] if len(ups) > 1 else prev)
+                if sided and join.keys:
+                    # SSIS joins on the first sort key columns of the two inputs, and the package states them
+                    compare = "is not distinct from" if join.nulls_match else "="
+                    on = " and ".join(f"a.{self.q(a)} {compare} b.{self.q(b)}" for a, b in join.keys)
+                    if join.nulls_match:
+                        notes.append(f"merge join '{c.name}': a NULL key matches a NULL key, as the package sets it (is not distinct from); "
+                                     "use = if the keys are never NULL")
+                else:
+                    notes.append(f"merge join '{c.name}': join keys come from the upstream sort order and must be filled in")
+                    rank[0] = 2  # the join condition is a TODO, so the model cannot be right as generated
+                    on = "1 = 1 /* TODO join keys */"
+                if sided and join.columns:
+                    made = [f"{'a' if side == 'left' else 'b'}.{self.q(source)}" + (f" as {self.q(name)}" if source != name else "") for name, side, source in join.columns]
+                    select, out_cols = "select\n" + ind(",\n".join(made)), [name for name, _side, _source in join.columns]
+                else:
+                    select, out_cols = "select a.*, b.*", None
+                return add(key, c.name, f"{select}\nfrom {left} as a\n{join.join_type} join {right} as b\n    on {on}", out_cols)
             if c.kind == "scd":
                 roles = c.dimension_roles
                 extras["scd"] = {"key": list(roles.key), "type1": list(roles.type1), "type2": list(roles.type2), "fixed": list(roles.fixed)}

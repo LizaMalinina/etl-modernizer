@@ -168,6 +168,8 @@ class ColumnFacts:
     cache_column: str = ""  # cache transform: the cache column an input column fills
     read_write: bool = False  # the component may change the input column in place
     external_column: str = ""  # destination or command: the table column or parameter an input column is written to
+    input: str = ""  # name of the input an input column arrives on
+    sort_position: int = 0  # place of an input column in the sort key of its input; 0 when it is not part of it
 
     @property
     def text(self):
@@ -186,6 +188,8 @@ def column_facts(props):
         cache_column=props.get("CacheColumnName") or "",
         read_write=props.get("usageType") == "readWrite",
         external_column=props.get("externalColumn") or "",
+        input=props.get("input") or "",
+        sort_position=abs(int(props["sortKeyPosition"])) if re.fullmatch(r"-?\d+", props.get("sortKeyPosition") or "") else 0,
     )
 
 
@@ -213,6 +217,17 @@ class Lookup:
     copies: tuple  # ((output column, reference column), ...) on the match output
     no_match: str  # redirect | ignore | error_output | fail, see lookup_no_match
     cached: bool  # reads a cache connection, not a table or query
+
+
+@dataclass(frozen=True)
+class MergeJoin:
+    """What a Merge Join component joins. SSIS joins two sorted inputs on the first columns of their sort keys."""
+    join_type: str  # full outer | left | inner; a left join keeps every row of the left input
+    left: str  # name of the left input; "" when the package lists no inputs
+    right: str
+    keys: tuple  # ((left column, right column), ...); empty when the package does not state the sort keys of both inputs
+    columns: tuple  # ((output column, "left" or "right", input column), ...); empty unless every output column names its input column
+    nulls_match: bool  # a NULL key matches a NULL key
 
 
 @dataclass(frozen=True)
@@ -284,9 +299,22 @@ class Component:
         return (table, column) if table and column else None
 
     @property
-    def join_type(self):
-        """Merge join: full outer, left or inner."""
-        return JOIN_TYPES.get(str(self.props.get("JoinType", "2")), "inner")
+    def merge_join(self):
+        left, right = (list(self.inputs) + ["", ""])[:2]  # the package lists the left input first
+        columns = self.input_columns()
+        count = _whole(self.props.get("NumKeyColumns"))
+
+        def key_of(side):
+            """The first `count` sort key columns of an input, or nothing when they are not all stated."""
+            ordered = sorted((facts.sort_position, name) for _ref, name, _lid, facts in columns if facts.input == side and facts.sort_position)[:count]
+            return [name for _position, name in ordered] if [position for position, _name in ordered] == list(range(1, count + 1)) else []
+
+        keys = tuple(zip(key_of(left), key_of(right))) if left and right and count else ()
+        side_of = {ref: ("left" if facts.input == left else "right", name) for ref, name, _lid, facts in columns if facts.input in (left, right)}
+        made = [(name, *side_of.get((column_facts(p).links or ("",))[0], ("", ""))) for o in self.outputs for name, _dt, p in o.columns]
+        stated = bool(made) and left != "" and right != "" and all(side for _name, side, _source in made)
+        return MergeJoin(JOIN_TYPES.get(str(self.props.get("JoinType", "2")), "inner"), left, right, keys, tuple(made) if stated else (),
+                         str(self.props.get("TreatNullsAsEqual", "true")).lower() == "true")
 
     def facts(self, output, column):
         """ColumnFacts of an output column; empty facts when the component has no such column."""
@@ -476,11 +504,14 @@ def _component(el):
         for oc in o.findall("outputColumns/outputColumn"):
             out_ids[oc.get("lineageId") or oc.get("refId")] = (o.get("name"), oc.get("name"), external.get(oc.get("externalMetadataColumnId"), ""))
     in_lineage = []
-    for ic in el.findall("inputs/input/inputColumns/inputColumn"):
-        facts = _props(ic)
-        facts["usageType"] = ic.get("usageType") or ""  # readWrite: the component may change the column in place
-        facts["externalColumn"] = ext.get(ic.get("externalMetadataColumnId"), ("",))[0]  # the table column it is written to
-        in_lineage.append((ic.get("refId") or "", ic.get("cachedName") or ic.get("name") or "", ic.get("lineageId") or "", facts))
+    for i in el.findall("inputs/input"):
+        for ic in i.findall("inputColumns/inputColumn"):
+            facts = _props(ic)
+            facts["usageType"] = ic.get("usageType") or ""  # readWrite: the component may change the column in place
+            facts["externalColumn"] = ext.get(ic.get("externalMetadataColumnId"), ("",))[0]  # the table column it is written to
+            facts["input"] = i.get("name") or ""
+            facts["sortKeyPosition"] = ic.get("cachedSortKeyPosition") or ""  # negative: sorted descending
+            in_lineage.append((ic.get("refId") or "", ic.get("cachedName") or ic.get("name") or "", ic.get("lineageId") or "", facts))
     aggregations = []
     if kind == "aggregate":
         input_names = {ref: name for ref, name, _lid, _facts in in_lineage}
